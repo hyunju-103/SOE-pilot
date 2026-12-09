@@ -17,9 +17,10 @@ templates/engine.js.
    by the waterfall (the cap is inert under the waterfall by design, see
    check_cash_waterfall.py part 6); those years are not asserted.
 3. Cash never exceeds current assets (C3b), for arrears_pct_of_revenue <= 0.1. At
-   0.3 of revenue per year the write-down exceeds the non-cash current assets of
-   some demo SOEs, which drives current assets below cash or below zero; that is
-   a corner of the write-down (no floor), not asserted here.
+   0.3 of revenue per year the write-down used to exceed the non-cash current
+   assets of some demo SOEs; since 2026-10-26 it is capped at the non-cash current
+   assets left (see check_arrears_cap.py), but this check still asserts C3b only
+   up to 0.1.
 """
 
 import json

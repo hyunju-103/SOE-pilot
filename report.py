@@ -2,13 +2,13 @@
 Interactive HTML version of the SOE Fiscal Risk Tool.
 
 Builds one self-contained .html file that works like the Streamlit app, one
-tab per page: Home (overview, toolkit modules, data upload with column
-mapping, data quality), Report (five sections: executive summary, financial
-performance, distress and fiscal risk, stress tests, policy implications —
-prints to PDF), KPI Dashboard, Altman Z-EM, Expected Fiscal Cost, Shock
-Scenarios (bottom-up exposures, fuel subsidy, single scenario, correlated
-Monte Carlo, all SOEs), Government Support, Early Warning and Assumptions &
-sources (parameter register, data dictionary). It opens in any browser and
+tab per page: Home (overview, scope, toolkit modules, data upload with column
+mapping, data quality), How it works (plain-language guide and shock
+transmission), KPI Dashboard, Distress Indicator (Altman Z-EM), Expected
+Fiscal Cost, Shock Scenarios (one SOE, Monte Carlo range, portfolio macro
+shock ranking, model check against past years), Early Warning and Report
+(five sections — prints to PDF). Government Support and Technical notes
+(assumptions & sources) are kept off the tab bar but still built. It opens in any browser and
 needs no Python or server; people can load their own CSV/Excel file into it.
 
 How it fits together
@@ -18,6 +18,11 @@ How it fits together
                        narrative.py, utils/summary.py, the GRE uplift and
                        schema.py's column matching
   templates/app.js     the tabs, controls and SVG charts
+  templates/simple.js  the default "Simple view" (overview and one-SOE pages), inlined into
+                       app.js at /*__SIMPLE_JS__*/; templates/simple.css is inlined at the
+                       end of app.css at /*__SIMPLE_CSS__*/
+  templates/explainer.js  the "How it works" tab (non-specialist guide and shock
+                       transmission), inlined into app.js at /*__EXPLAINER_JS__*/
 This module embeds the statement rows and every config.py number the engine
 needs, then inlines the four files into a single page.
 
@@ -78,7 +83,7 @@ def config_payload() -> dict:
         "ZEM_COEFFICIENTS", "ZEM_CONSTANT", "ZEM_LABELS", "ZEM_DESCRIPTORS", "ZEM_COMPONENT_STRONG_THRESHOLD",
         "SINGLE_DRIVER_SHARE_THRESHOLD", "ZONES", "Z_DISTRESS_CUTOFF", "Z_SAFE_CUTOFF", "Z_RATING_TABLE", "PD_BY_ZONE",
         "LGD_SLIDER_MIN", "LGD_SLIDER_MAX", "LGD_SLIDER_DEFAULT", "SECTOR_RECOVERY_DATA", "KPI_THRESHOLDS",
-        "KPI_CATEGORIES", "CATEGORY_LABELS", "CATEGORY_ORDER", "SECTOR_FUEL_COST_SHARE", "SECTOR_REVENUE_VOLATILITY",
+        "KPI_CATEGORIES", "CATEGORY_LABELS", "CATEGORY_ORDER", "CATEGORY_EXPLAIN", "KPI_HOW_TO_READ", "KPI_PLAIN", "SECTOR_FUEL_COST_SHARE", "SECTOR_REVENUE_VOLATILITY",
         "DEFAULT_SHOCK_PARAMS", "MC_DEFAULT_SIMULATIONS", "MC_DEFAULT_FUEL_STD", "MC_DEFAULT_FX_STD",
         "MC_DEFAULT_CORRELATION", "MC_HORIZON_YEARS", "DEFAULT_GDP_GROWTH", "REQUIRED_COLUMNS", "OPTIONAL_SHOCK_COLUMNS",
         "GLOSSARY", "RATING_SCALE_ASC", "SOVEREIGN_OUTLOOK_OPTIONS", "ROLE_LEVELS", "ROLE_SCORE", "ROLE_CRITERIA",
@@ -87,7 +92,7 @@ def config_payload() -> dict:
         "REPORT_STRESS_CHANNELS", "REPORT_EFC_GDP_WATCH", "REPORT_EFC_GDP_ALERT",
         "DEFAULT_EXPOSURES", "DEFAULT_CASH_SETTINGS", "OIL_SHOCK_PRESET", "WATERFALL_PRESET", "WATERFALL_TIERS", "WATERFALL_ORDERS", "WATERFALL_SCENARIOS", "EAD_SHARE_DEFAULT", "EAD_SHARE_PRESETS", "MC_DEFAULT_RATE_STD_BPS",
         "MC_DEFAULT_REVENUE_STD_SD", "MC_DEFAULT_CORRELATIONS", "PARAMETER_REGISTER", "PARAMETER_STATUS_LABELS",
-        "LINE_SMOOTH_TENSION",
+        "LINE_SMOOTH_TENSION", "SHOCK_TYPES", "SHOCK_SIZE_NOTE", "TRIGGER_CATEGORIES", "HOW_GLOSSARY",
     ]
     out = {n: getattr(config, n) for n in names}
     out["ROLE_LINK_TO_TIER"] = config._ROLE_LINK_SCORE_TO_TIER
@@ -139,6 +144,16 @@ def _pack(recs: list) -> dict:
     return {"cols": cols, "data": [[r.get(c) for c in cols] for r in recs]}
 
 
+def _weo_gdp():
+    """The IMF WEO nominal-GDP table (assets/weo_gdp.json, made by scripts/fetch_weo_gdp.py), or None when the
+    file is missing: the page then looks GDP up at the World Bank, as before."""
+    path = Path(__file__).resolve().parent / "assets" / "weo_gdp.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def build_app_data(
     raw_df: pd.DataFrame,
     lgd_pct: float = config.LGD_SLIDER_DEFAULT,
@@ -168,7 +183,7 @@ def build_app_data(
         # 30 invented SOEs x 20 years, to see how long histories and large portfolios are drawn
         "long": dict(_pack(rows_payload(data_loader.long_panel_demo())), label=data_loader.LONG_PANEL_LABEL, example=True),
     }
-    return {"config": config_payload(), "data": {"meta": meta, "datasets": datasets}}
+    return {"config": config_payload(), "data": {"meta": meta, "datasets": datasets, "gdp": _weo_gdp()}}
 
 
 def _json_script(obj) -> str:
@@ -187,6 +202,12 @@ def render_html(app: dict, standalone: bool = True) -> str:
     app_js = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
     extension_js = (TEMPLATE_DIR / "support_additions.js").read_text(encoding="utf-8")
     chart_export_js = (TEMPLATE_DIR / "chart_export.js").read_text(encoding="utf-8")
+    explainer_js = (TEMPLATE_DIR / "explainer.js").read_text(encoding="utf-8")
+    simple_js = (TEMPLATE_DIR / "simple.js").read_text(encoding="utf-8")
+    simple_css = (TEMPLATE_DIR / "simple.css").read_text(encoding="utf-8")
+    css = css.replace("/*__SIMPLE_CSS__*/", simple_css)
+    app_js = app_js.replace("/*__EXPLAINER_JS__*/", explainer_js)
+    app_js = app_js.replace("/*__SIMPLE_JS__*/", simple_js)
     app_js = app_js.replace("/*__SUPPORT_EXTENSION_JS__*/", extension_js)
     title = html_lib.escape(app["data"]["meta"]["title"])
     body = (

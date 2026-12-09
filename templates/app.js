@@ -317,7 +317,8 @@
   function hbars(box, rows, opt = {}) {
     const W = widthOf(box), narrow = W < 520;
     // narrow cards: size the label column to the longest name (up to ~40% of the width) instead of a fixed 76px
-    const maxLen = Math.max(4, ...rows.map((r) => String(r.label).length));
+    // (the grey sub-line, e.g. "CCC+ · PD 16.3%", counts too, so it is not cut short)
+    const maxLen = Math.max(4, ...rows.map((r) => Math.max(String(r.label).length, r.sub ? String(r.sub).length * (6.2 / 7.4) : 0)));
     const L = narrow ? Math.max(64, Math.min(Math.round(W * 0.42), Math.round(maxLen * 7.4) + 8)) : opt.L || 164, R = narrow ? 72 : opt.R || 104, T = opt.shade ? 20 : 6, B = 28, rowH = opt.rowH || 38, bh = 14;
     const nName = narrow ? Math.max(6, Math.floor((L - 8) / 7.4)) : 24, nSub = narrow ? Math.max(6, Math.floor((L - 6) / 6.2)) : 26;
     const vals = rows.map((r) => r.v).filter(ok);
@@ -496,7 +497,7 @@
   /* =====================================================================
      state + data
      ===================================================================== */
-  const S = { tab: "home", sectorSel: new Set(), built: {} };
+  const S = { tab: "simple", sectorSel: new Set(), built: {} };
   const DATASETS = DATA.datasets || {};
   // report.py packs each dataset as {cols, data}; unpack to one object per row
   for (const k in DATASETS) { const d = DATASETS[k]; if (!d.rows && d.cols) d.rows = d.data.map((r) => Object.fromEntries(d.cols.map((c, i) => [c, r[i]]))); }
@@ -532,9 +533,11 @@
     S.years = uniq(S.en.map((r) => r.Year)).sort((a, b) => a - b);
     S.names = uniq(S.en.map((r) => r.Entity)).sort();
     S.gdp = key === "report" && M.gdp ? M.gdp : null;
-    S.gdpInputUnit = "statements";
-    S.gdpCountry = "SEN";  // Sensible starting point for SENELEC; user can choose any country.
-    S.gdpResult = null;
+    // GDP lookup: nothing is looked up until a country is chosen (or the data carry a Country column)
+    S.gdpSrc = S.gdp ? { kind: "manual" } : null;
+    S.gdpInputUnit = S.gdpInputUnit || "billion";
+    S.gdpCountry = "";
+    S.gdpSeries = null; // set from the statements' currency: US dollars when they are in USD, else local currency
     S.gdpYear = null;
     S.growth = M.gdp_growth ?? CFG.DEFAULT_GDP_GROWTH;
     S.volCache = {};
@@ -588,20 +591,22 @@
     const yrs = S.years, lastY = last(yrs);
     const firstName = S.names[0];
     const efcAll = latestOf(S.en).map((r) => [r.Entity, E.efcRow(r, M.lgd_pct).EFC]).sort((a, b) => (b[1] || 0) - (a[1] || 0));
-    S.kpi = { view: "trend", from: yrs[0], to: lastY, soe: firstName, trend: {}, cmp: {}, period: "recent", year: lastY, avgFrom: yrs[0], avgTo: lastY, scCat: "headline", all: false };
+    S.simple = { scen: "none", soe: null, all: false, range: {}, open: {} };
+    S.kpi = { view: "trend", from: yrs[0], to: lastY, soe: firstName, group: CFG.CATEGORY_ORDER[0], trend: {}, cmp: {}, period: "recent", year: lastY, avgFrom: yrs[0], avgTo: lastY, scCat: "headline", all: false };
     S.alt = { view: "components", soe: firstName, from: yrs[0], to: lastY, period: "recent", year: lastY, avgFrom: yrs[0], avgTo: lastY, all: false };
     S.efc = { year: lastY, mode: "single", lgd: M.lgd_pct ?? CFG.LGD_SLIDER_DEFAULT, per: {}, sens: efcAll.length ? efcAll[0][0] : firstName, basis: "total_liabilities", ead: CFG.EAD_SHARE_DEFAULT, all: false };
     const shockSoe = firstName;
     S.sh = {
       soe: shockSoe, year: null, mags: Object.assign({}, ZERO_MAG), expo: null, expoSrc: {}, expoFor: null,
-      H: 3, D: 2, lgd: M.lgd_pct ?? CFG.LGD_SLIDER_DEFAULT, ead: CFG.EAD_SHARE_DEFAULT, view: "single", ptab: "fuel", allExpo: "own",
+      H: 3, D: 2, lgd: M.lgd_pct ?? CFG.LGD_SLIDER_DEFAULT, ead: CFG.EAD_SHARE_DEFAULT, view: "single", mode: "none", stype: "fuel", open: {},
       mc: { n: CFG.MC_DEFAULT_SIMULATIONS, fsd: CFG.MC_DEFAULT_FUEL_STD, xsd: CFG.MC_DEFAULT_FX_STD, rsd: CFG.MC_DEFAULT_RATE_STD_BPS, vsd: CFG.MC_DEFAULT_REVENUE_STD_SD,
         corr: Object.assign({}, CFG.MC_DEFAULT_CORRELATIONS, { "fuel|fx": CFG.MC_DEFAULT_CORRELATION }) },
     };
     S.rep = { scen: "combined", soe: null, all: false };
     S.asm = { status: new Set(Object.keys(CFG.PARAMETER_STATUS_LABELS)), group: "all" };
     S.gre = { sov: "BB", outlook: "Stable", role: {}, link: {}, sel: firstName };
-    S.ew = { tl: null };
+    S.ew = { tl: null, cat: "all", sel: null };
+    S.how = { soe: null, shock: (S.how && S.how.shock) || "fuel", stop: (S.how && S.how.stop) || "accounts" };
   }
 
   /* ---------- band + filter bar ---------- */
@@ -636,37 +641,66 @@
 
   /* ---------- tabs ---------- */
   const FILTER_TABS = new Set(["kpi", "altman", "efc", "warning"]);
+  const SIMPLE_TABS = new Set(["simple", "soe"]); // pages of the Simple view; they have no tab-bar button
   const pages = {};
   function showTab(id, force) {
     if (!pages[id]) id = "home";
     S.tab = id;
+    const simpleMode = SIMPLE_TABS.has(id);
+    document.body.dataset.mode = simpleMode ? "simple" : "analyst";
+    if (!simpleMode) S.lastAnalyst = id;
+    const ms = document.getElementById("modeSwitch");
+    if (ms) {
+      ms.dataset.selected = simpleMode ? "simple" : "analyst";
+      ms.querySelectorAll("[data-mode-target]").forEach((btn) => {
+        const selected = btn.dataset.modeTarget === ms.dataset.selected;
+        btn.setAttribute("aria-pressed", String(selected));
+      });
+    }
     document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === id)));
+    // Government Support and Technical notes are off the tab bar; their tab shows only while one of them is open
+    document.querySelectorAll("#tabs li.tab-hidden").forEach((li) => { li.hidden = li.querySelector("button").dataset.tab !== id; });
     document.querySelectorAll("main .page").forEach((p) => { p.hidden = p.id !== id; });
     $("#filterbar").hidden = !FILTER_TABS.has(id);
     const root = document.getElementById(id);
+    document.body.dataset.tab = id;
     if (!S.built[id] || force) { pages[id].build(root); S.built[id] = true; }
+    else root.querySelectorAll(".gdp-control").forEach((b) => b._sync && b._sync()); // GDP is shared by the EFC and Shock tabs
     pages[id].render();
+    // every tab links to the part of the How it works guide that explains it
+    if (HW_GUIDE[id]) {
+      const ph = root.querySelector(".page-head > div:first-child");
+      if (ph && !ph.querySelector(".hw-guide")) ph.appendChild(el("a", { class: "hw-guide", href: "#view-how", onclick: (e) => { e.preventDefault(); goHow(HW_GUIDE[id]); } }, "New to this tab? How to read it →"));
+    }
     // "#view-<tab>" deep-links a tab; the token matches no element id, so the browser never jumps the page to it
     try { history.replaceState(null, "", "#view-" + id); } catch (e) { /* hash is optional */ }
   }
   document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => { showTab(b.dataset.tab); window.scrollTo({ top: 0 }); }));
+  const modeSw = document.getElementById("modeSwitch");
+  if (modeSw) modeSw.querySelectorAll("[data-mode-target]").forEach((btn) => btn.addEventListener("click", () => {
+    const target = btn.dataset.modeTarget;
+    if ((target === "simple") === SIMPLE_TABS.has(S.tab)) return;
+    showTab(target === "simple" ? "simple" : (S.lastAnalyst || "home"));
+    window.scrollTo({ top: 0 });
+  }));
   const bandUp = document.getElementById("bandUpload");
   if (bandUp) bandUp.addEventListener("click", () => {
     showTab("home"); window.scrollTo({ top: 0 });
     const c = document.getElementById("uploadCard");
-    if (c) { c.classList.remove("flash"); void c.offsetWidth; c.classList.add("flash"); const z = c.querySelector("label.btn"); if (z) z.focus(); }
+    if (c) { c.classList.remove("flash"); void c.offsetWidth; c.classList.add("flash"); const z = document.getElementById("upload"); if (z) z.focus(); }
   });
   function rebuild() { const root = document.getElementById(S.tab); pages[S.tab].build(root); pages[S.tab].render(); }
 
   /* =====================================================================
      HOME
      ===================================================================== */
+  // the SOE fiscal-risk toolkit as agreed on 2026-10-26: one early-warning framework (country analysis and
+  // monitoring are the same thing, not a separate "global" tool), hidden subsidies, the energy model, PSO last
   const MODULES = [
-    ["Country Analysis", "This tool", "ok", "Upload a country's SOE statements: KPIs, Altman Z-EM, expected fiscal cost, shocks, government support, early warning and the report."],
-    ["Global Monitoring", "Prototype", "watch", "Cross-country SOE benchmarking (Pacific monitor first). Needs the standardised multi-country repository."],
-    ["Hidden Subsidies", "Planned", "none", "Financing advantage over comparable private firms × SOE base. Formula and variables still to be confirmed from the reference note."],
-    ["PSO Analysis", "Planned", "none", "Public service obligations: separating PSO costs from inefficiency, building on the viability assessment here."],
-    ["Energy Fiscal Risk", "Separate model", "none", "Tariffs, cost recovery and subsidies in the power sector (Ghana model, other team). The fuel shock here covers pass-through and subsidy cases."],
+    ["Early Warning Framework & Monitoring", "This tool", "ok", "Screens a country's SOEs from their yearly accounts: health ratios, distress score, expected fiscal cost, shocks and trigger rules. Monitoring means running it again each year with new accounts."],
+    ["Hidden Subsidies", "In progress", "watch", "Support the State gives SOEs that does not show in the budget, such as cheap loans, guarantees and unpaid taxes. Method drafted and applied to one country; the tool comes next."],
+    ["Energy Sector Fiscal Risk", "Model exists", "watch", "The deep dive for power utilities this screen flags: tariffs, cost recovery, subsidies and the whole sector, including independent power producers. Built for Ghana, being generalised."],
+    ["PSO Analysis", "Later", "none", "Whether the compensation for public service obligations is adequate or rewards inefficiency. Needs counterfactual data; to be developed after the hidden-subsidies work."],
   ];
   /** hero + four headline tiles for the whole portfolio (Home and the Report's executive summary) */
   function overviewBlocks(hero, tiles, st) {
@@ -695,7 +729,7 @@
         S.gdp ? `${pctS(total / S.gdp)} of GDP · LGD ${fmt(lgd, 0)}% · ${eadTxt}` : `PD × EAD × LGD, latest year · LGD ${fmt(lgd, 0)}% · ${eadTxt} · add GDP on the Expected Fiscal Cost tab`),
       top ? tile("Largest single exposure", zk(top.r.Zone), ZLABEL[zk(top.r.Zone)], money(top.e), CUR, `${top.r.Entity} · ${total ? Math.round((top.e / total) * 100) : 0}% of portfolio EFC · rated ${top.r.Rating}, PD ${pctAuto(E.pdByRating(top.r.Rating))}`) : null,
       tile("Drop a zone under standard stress", drops.length ? "alert" : "ok", drops.length ? "Alert" : "Good", String(drops.length), `of ${pl(n, "SOE")}`,
-        (drops.length ? dropTxt + " · " : "") + `portfolio EFC ${sgn(eB ? (eS / eB - 1) * 100 : NaN, 0)}% against no shock in year ${CFG.MC_HORIZON_YEARS} · each SOE's own exposures`),
+        (drops.length ? dropTxt + " · " : "") + `by year ${CFG.MC_HORIZON_YEARS}, each SOE under the standard stress with its own exposures · which SOEs drive the cost: Shock Scenarios › Portfolio macro shock`),
       worst && worst.dz < 0
         ? tile("Fastest deterioration", zk(worst.r.Zone), ZLABEL[zk(worst.r.Zone)], sgn(worst.dz, 2), "Z″ points", `${worst.r.Entity}: ${fmt(worst.f.Z_EM, 2)} in ${worst.f.Year} to ${fmt(worst.r.Z_EM, 2)} in ${worst.r.Year} · ${worst.f.Rating} to ${worst.r.Rating}`)
         : tile("Fastest deterioration", "ok", "Good", "None", "", moved.length ? "No SOE's Z″ fell over the period" : "Needs at least two years per SOE"),
@@ -762,37 +796,83 @@
         el("h3",{},heading),el("ul",{},parts.map(x=>el("li",{},x))))));
   }
 
-  pages.home = {
+  /** plain-language limits (Home and How it works), from the explainer's recap */
+  function notThis() {
+    return el("section", { class: "card not-this", "aria-label": "What the tool is not" },
+      el("h3", {}, "What the tool is not"),
+      el("ul", {},
+        el("li", {}, el("b", {}, "Not a budget forecast. "), "It is a first screen that tells you where to look closer. Results are projections from a model."),
+        el("li", {}, el("b", {}, "Not an agency rating. "), "The rating is read off the accounts alone, not given by S&P, Moody's or Fitch."),
+        el("li", {}, el("b", {}, "Not observed default history. "), "The chance of distress for each rating step is a starting assumption set by the team."),
+        el("li", {}, el("b", {}, "Not fixed. "), "The share the government would bear (LGD), the exposure (EAD) and the shock exposures are assumptions you can change."),
+        el("li", {}, el("b", {}, "Not about banks. "), "State banks and other financial SOEs need a different framework.")));
+  }
+  /** the order to use the tool in, as clickable steps (Home) */
+  const WORKFLOW = [
+    ["home", "Load data", "Your SOEs' yearly accounts, or a built-in example"],
+    ["how", "How it works", "Read once: from accounts to fiscal cost, and how a shock travels"],
+    ["kpi", "Check health", "KPI Dashboard and Distress Indicator: which SOEs are weak, and why"],
+    ["efc", "Expected fiscal cost", "What each SOE could cost the budget: PD × EAD × LGD"],
+    ["shock", "Test shocks", "What could make it worse: fuel, exchange rate, interest rates, revenue, arrears"],
+    ["warning", "Act early", "Trigger rules and the follow-up each signal calls for"],
+    ["report", "Report", "A five-section write-up of all of the above"],
+  ];
+  function workflow() {
+    return el("ol", { class: "flow", "aria-label": "How to use the tool" }, WORKFLOW.map(([id, t, d], i) =>
+      el("li", {}, el("a", { href: "#view-" + id, onclick: (e) => { e.preventDefault(); showTab(id); window.scrollTo({ top: 0 }); } },
+        el("span", { class: "flow-n num" }, String(i + 1)), el("b", {}, t), el("span", {}, d)))));
+  }
+  /** what the tool covers and what it does not (financial SOEs, several countries, sector-wide energy, PSO) */
+  function scopeCard() {
+    const c = card("What the tool covers", "Read this before presenting results", null, "top");
+    c.body.append(el("div", { class: "scope-grid" },
+      el("div", { class: "scope-in" }, el("h4", {}, "Covered"), el("ul", {},
+        el("li", {}, el("b", {}, "Non-financial SOEs: "), "power, water, transport, telecoms, farming, industry and other companies that sell goods or services."),
+        el("li", {}, el("b", {}, "One country, several SOEs: "), "a first screen of a country's portfolio from each SOE's yearly accounts."),
+        el("li", {}, el("b", {}, "Triage, not a forecast: "), "which SOEs to look at first, what they could cost, and what could make it worse. Results are projections from a model."))),
+      el("div", { class: "scope-out" }, el("h4", {}, "Not covered here"), el("ul", {},
+        el("li", {}, el("b", {}, "Financial-sector SOEs "), "(state banks, insurers, development banks). See the question below."),
+        el("li", {}, el("b", {}, "Cross-country benchmarking. "), "The tool works on one country at a time for now."),
+        el("li", {}, el("b", {}, "The whole power sector "), "(independent power producers, distributors). A utility flagged here goes to the energy-sector model for a deep dive."),
+        el("li", {}, el("b", {}, "Whether public-service compensation is adequate. "), "The tool takes transfers as they are; that question belongs to the PSO work.")))),
+      el("details", { class: "plain" }, el("summary", {}, "Why are state banks and other financial SOEs not included?"),
+        el("p", { class: "note" }, "A bank is built differently from other companies: what it owns (its loans) is what other people owe. Its health is judged on capital, asset quality and liquidity rules, not on the ratios used here, and its risks spread through the financial system (deposit runs, contagion between banks). Assessing it needs a separate framework and stress tests, usually done by financial-sector specialists. This tool is designed for non-financial SOEs. Government backing of bank lending to SOEs (for example a letter of comfort) is a link worth noting, but it is not modelled here.")));
+    return c.root;
+  }
+  /** the longer Home material from the 2026-10-26 meeting: load data, data quality, how to use the tool, scope, toolkit */
+  pages.about = {
     build(root) {
       const H = {};
       this.H = H;
-      H.hero = el("div", { class: "card hero compact" });
-      H.tiles = el("div", { class: "tiles" });
-      H.upload = el("div", { class: "card top upload-card stacked", id: "uploadCard" });
+      H.upload = el("div", { class: "card top upload-card stacked" });
       H.more = el("div", { class: "card upl-more-card" });
       H.dq = card("Data quality and provenance", "Where the numbers come from, as far as the file says", null, "top");
-      H.about = card("How it works", null, null);
-      const mods = el("div", { class: "modules" }, MODULES.map(([name, status, k, text]) => el("div", { class: "module" + (k === "ok" ? " on" : "") },
+      H.about = card("The tabs at a glance", null, null);
+      const mods = el("div", { class: "modules four" }, MODULES.map(([name, status, k, text]) => el("div", { class: "module" + (k === "ok" ? " on" : "") },
         el("div", { class: "tile-top" }, el("span", { class: "module-name" }, name), stChip(k, status)), el("p", {}, text))));
       root.replaceChildren(
-        pageHead("SOE FISCAL RISK TOOL", "SOE Fiscal Risk Dashboard",
-          "A layered framework for state-owned enterprises: financial diagnostics (KPI Dashboard), distress signal (Altman Z-EM), fiscal exposure to the sovereign (Expected Fiscal Cost), dynamic shock simulation (Shock Scenarios), government support, trigger rules (Early Warning), and a five-section Report."),
-        el("div", { class: "grid home-top" }, el("div", { class: "s6" }, H.upload), el("div", { class: "s6 stack" }, H.hero, H.tiles)),
+        pageHead("ABOUT THE TOOL", "About the tool and your data",
+          "When a state-owned enterprise (SOE) cannot pay its debts, the budget usually pays. This tool estimates how much that could cost, shows which SOEs to look at first, and tests what could make it worse. It is a first screen, built from each SOE's yearly accounts.",
+          el("button", { class: "btn", type: "button", onclick: () => { showTab("home"); window.scrollTo({ top: 0 }); } }, "Back to the start screen")),
+        el("div", { class: "grid home-top" }, el("div", { class: "s6" }, H.upload), el("div", { class: "s6" }, H.dq.root)),
         H.more,
-        el("h3", { class: "sec-label" }, "Where this tool sits in the SOE fiscal-risk toolkit"), mods,
-        el("div", { class: "grid", style: "margin-top:16px" }, el("div", { class: "s7" }, H.dq.root), el("div", { class: "s5" }, H.about.root)),
-        modelNotes(),
+        el("h3", { class: "sec-label" }, "How to use it"), workflow(),
+        el("div", { class: "grid", style: "margin-top:16px" }, el("div", { class: "s7" }, scopeCard()), el("div", { class: "s5" }, H.about.root)),
+        el("h3", { class: "sec-label" }, "The SOE fiscal-risk toolkit, and where this tool sits"), mods,
+        el("p", { class: "note" }, "How they connect: this early-warning screen stays general and flags SOEs in trouble; a power utility it flags goes to the energy-sector model for a deep dive, which also covers the rest of the sector. Hidden subsidies and PSO analysis look at what the State already gives each SOE."),
+        notThis(),
+        el("details", { class: "plain analyst-fold" }, el("summary", {}, "For analysts: main assumptions and limitations"), modelNotes()),
       );
       this.buildUpload(H.upload);
       this.buildQuality(H.dq.body);
       this.buildAbout(H.about.body);
     },
-    /** top of Home: load a file, or switch to one of the built-in datasets */
+    /** top of About: load a file, or switch to one of the built-in datasets */
     buildUpload(box) {
       const msg = el("div");
-      const input = el("input", { type: "file", id: "upload", accept: ".csv,.xlsx,.xls,.txt", class: "sr-file" });
-      const pick = el("label", { class: "btn primary", for: "upload" }, "Choose a file");
-      const dz = el("div", { class: "dropzone big", id: "dropzone" },
+      const input = el("input", { type: "file", id: "upload-about", accept: ".csv,.xlsx,.xls,.txt", class: "sr-file" });
+      const pick = el("label", { class: "btn primary", for: "upload-about" }, "Choose a file");
+      const dz = el("div", { class: "dropzone big" },
         el("div", { class: "dz-icon", "aria-hidden": "true" }, "⬆"),
         el("div", { class: "dz-text" }, el("b", {}, "Drop a CSV or Excel file here"), el("span", { class: "muted" }, " or "), pick, input),
         el("small", { class: "muted" }, "One row per SOE-year. Column names are matched to the standard schema, numbers such as 1,234 · (1,234) · 35% are read, and title rows above the table are skipped. The file is read in this browser only; nothing is sent anywhere."));
@@ -815,7 +895,8 @@
         el("div", { class: "lbl", style: "margin-top:12px" }, "Standard template"),
         el("div", { class: "btn-row" }, dataButtons(templateCSV, "soe_tool_template.csv", "template"), dataButtons(dictionaryCSV, "soe_variable_dictionary.csv", "dictionary")));
       const note = S.uploadNote ? el("div", { class: "alert-box ok" }, S.uploadNote) : null;
-      put(box, el("div", { class: "upl-grid" }, el("div", { class: "upl-main" }, el("h3", {}, "Load data"), dz, note, msg), side));
+      const soon = el("p", { class: "note coming" }, el("b", {}, "Coming next: "), "upload the PDF financial statements and have the numbers extracted into the template for you.");
+      put(box, el("div", { class: "upl-grid" }, el("div", { class: "upl-main" }, el("h3", {}, "Load data"), dz, soon, note, msg), side));
       // the wide sections (column mapping, required columns, preview) run full width right under the top row
       put(this.H.more, S.mapping ? mappingDetails(S.mapping) : null, ...this.dataDetails());
     },
@@ -823,7 +904,7 @@
     dataDetails() {
       const cols = el("details", { class: "plain" }, el("summary", {}, "Required and optional columns"),
         el("p", { class: "note" }, el("b", {}, "Required: "), CFG.REQUIRED_COLUMNS.join(", ") + "."),
-        el("p", { class: "note" }, el("b", {}, "Optional, used when present: "), "Short Term Debt, FX Debt, Fuel Cost and the exposure shares (bottom-up shock exposures); Government Guaranteed Debt (observed EAD); Source File, Source Page, Audit Status, Extraction Method and Data Quality Flag (provenance). The full list with synonyms is on the ", go("assumptions", "Assumptions & sources"), " tab."));
+        el("p", { class: "note" }, el("b", {}, "Optional, used when present: "), "Short Term Debt, FX Debt, Fuel Cost and the exposure shares (bottom-up shock exposures); Government Guaranteed Debt (observed EAD); Source File, Source Page, Audit Status, Extraction Method and Data Quality Flag (provenance). The full list with synonyms is in the ", go("assumptions", "Technical notes"), "."));
       const prevCols = ["Entity", "Year", "Sector", "Revenues", "Operating Profits (EBIT)", "Net Income", "Total Assets", "Total Liabilities", "Equity", "Government Grants"];
       const preview = el("details", { class: "plain" }, el("summary", {}, `Data preview (${S.rows.length} rows)`),
         simpleTable(prevCols, S.rows.slice(0, 300).map((r) => prevCols.map((c) => (NUMCOLS.has(c) && c !== "Year" ? money(r[c]) : String(r[c] ?? "")))), { tall: true, right: (i) => i >= 3 }));
@@ -847,27 +928,155 @@
       const facts = el("ul", { class: "facts" },
         el("li", {}, el("b", {}, `${withEx} of ${pl(latest.length, "SOE")}`), " carry at least one shock exposure in the data (fuel cost, FX or short-term debt, exposure shares); the rest use sector or generic defaults on the Shock Scenarios tab."),
         el("li", {}, el("b", {}, `${withG} of ${pl(latest.length, "SOE")}`), " report government-guaranteed debt, which the Expected Fiscal Cost tab can use as the exposure at default."),
-        el("li", {}, "Parameters: ", el("b", {}, String(CFG.PARAMETER_REGISTER.filter((r) => r.status === "placeholder").length)), " of " + CFG.PARAMETER_REGISTER.length + " numbers the tool uses are still placeholders that need a source. * see ", go("assumptions", "Assumptions & sources"), "."));
+        el("li", {}, "Parameters: ", el("b", {}, String(CFG.PARAMETER_REGISTER.filter((r) => r.status === "placeholder").length)), " of " + CFG.PARAMETER_REGISTER.length + " numbers the tool uses are still placeholders that need a source; see the ", go("assumptions", "Technical notes"), "."));
       body.replaceChildren(...(blocks.length ? blocks : [el("p", { class: "note", style: "margin-top:0" }, "This file carries no provenance columns. Add source_file, source_page, audit_status, extraction_method and data_quality_flag (they are in the standard template) to record where each number came from and whether it is audited, extracted or a proxy.")]), facts);
     },
     buildAbout(body) {
       body.replaceChildren(
         el("ol", { class: "steps" },
-          el("li", {}, go("report", "Report"), " : the portfolio in five sections: executive summary, financial performance, distress and fiscal risk, stress tests, policy implications. Prints to PDF when the page is opened on its own."),
-          el("li", {}, go("kpi", "KPI Dashboard"), " : profitability, liquidity, solvency and fiscal-dependency ratios against illustrative thresholds; trend per SOE (any number of years) and comparison across SOEs."),
-          el("li", {}, go("altman", "Altman Z-EM"), " : the four components, the score, benchmarking, and the distress / grey / safe distribution with an indicative rating."),
-          el("li", {}, go("efc", "Expected Fiscal Cost"), " : PD × EAD × LGD: PD from each SOE's rating band, EAD a share of total liabilities or reported guaranteed debt, LGD set by you."),
-          el("li", {}, go("shock", "Shock Scenarios"), " : fuel, FX, interest-rate, revenue, refinancing and arrears shocks through each SOE's own exposures over a multi-year horizon, with a correlated Monte Carlo option."),
-          el("li", {}, go("gre", "Government Support"), " : Role × Link support tier and bounded rating uplift, capped by the sovereign."),
-          el("li", {}, go("warning", "Early Warning"), " : trigger rules and the signal each SOE sends."),
-          el("li", {}, go("assumptions", "Assumptions & sources"), " : every coefficient and default with its source and status, and the standard data dictionary.")),
-        el("p", { class: "note" }, "Every calculation runs in this page with the same formulas and config.py values as the Python tool."),
+          el("li", {}, go("how", "How it works"), " : the calculation in plain words, and how each shock travels through an SOE's accounts to the budget."),
+          el("li", {}, go("kpi", "KPI Dashboard"), " : profitability, liquidity, solvency and fiscal-dependency ratios against illustrative thresholds; trend per SOE and comparison across SOEs."),
+          el("li", {}, go("altman", "Distress Indicator"), " : one distress score per SOE (Altman Z″-EM) from four health checks, with its zone (safe, grey, distress) and an indicative rating."),
+          el("li", {}, go("efc", "Expected Fiscal Cost"), " : PD × EAD × LGD for each SOE and the portfolio, from the latest accounts. This is where SOEs are added up."),
+          el("li", {}, go("shock", "Shock Scenarios"), " : one SOE under a fuel, exchange-rate, interest-rate, revenue or arrears shock; a Monte Carlo simulation of the range of outcomes; a portfolio macro shock that ranks SOEs; and a check of the model against past years."),
+          el("li", {}, go("warning", "Early Warning"), " : trigger rules, grouped by issue, and the follow-up each signal calls for."),
+          el("li", {}, go("report", "Report"), " : everything above as a five-section report, ready to print.")),
+        el("p", { class: "note" }, "For analysts: every coefficient and default, with its source and status, is in the ", go("assumptions", "Technical notes"), ". Every calculation runs in this page with the same formulas and config.py values as the Python tool."),
         el("details", { class: "plain" }, el("summary", {}, "Glossary — what the terms mean"),
           simpleTable(["Term", "Meaning"], Object.entries(CFG.GLOSSARY).map(([k, v]) => [k, v]), { cls: "glossary" })),
       );
     },
+    render() {},
+  };
+
+  /* =====================================================================
+     HOME — the start screen: one question, one upload box, and the four questions the tool
+     answers, each with today's answer for the loaded data. The longer material is on About.
+     ===================================================================== */
+  const goTop = (id) => { showTab(id); window.scrollTo({ top: 0 }); };
+  function uploadIcon() {
+    const svg = svgEl("svg", { viewBox: "0 0 24 24", width: 22, height: 22, "aria-hidden": "true", class: "lp-ico" });
+    svgEl("path", { d: "M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round" }, svg);
+    svgEl("path", { d: "M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4", fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round" }, svg);
+    return svg;
+  }
+  /** the start-screen text as one paragraph: the end of it is hidden behind an inline "more..." so the upload box
+   *  stays on the first screen. Opening shows the rest in place, in the same paragraph, followed by "less". */
+  function moreText(shown, rest) {
+    const extra = el("span", { class: "lp-more-text", id: nid("lp-more") }, " " + rest);
+    extra.hidden = true;
+    const btn = el("button", { type: "button", class: "lp-more", "aria-expanded": "false", "aria-controls": extra.id }, "more...");
+    btn.addEventListener("click", () => {
+      const open = extra.hidden;
+      extra.hidden = !open; btn.setAttribute("aria-expanded", String(open)); btn.textContent = open ? "less" : "more...";
+    });
+    return [shown, extra, " ", btn];
+  }
+  pages.home = {
+    build(root) {
+      const H = (this.H = {});
+      const msg = el("div", { class: "lp-msg" });
+
+      /* 1. what the tool is for, and what it calculates (the Altman Z″-EM score explained in place) */
+      const zc = CFG.ZEM_COEFFICIENTS, zd = CFG.Z_DISTRESS_CUTOFF, zs = CFG.Z_SAFE_CUTOFF;
+      const scale = el("div", { class: "lp-scale", role: "img", "aria-label": `Distress at ${zd} or below, grey zone ${zd} to ${zs}, safe above ${zs}` },
+        el("span", { class: "z-d" }, el("i"), el("b", {}, "Distress"), `≤ ${fmt(zd, 1)}`),
+        el("span", { class: "z-g" }, el("i"), el("b", {}, "Grey zone"), `${fmt(zd, 1)}–${fmt(zs, 1)}`),
+        el("span", { class: "z-s" }, el("i"), el("b", {}, "Safe"), `> ${fmt(zs, 1)}`));
+      const formula = el("details", { class: "lp-formula" }, el("summary", {}, "The formula"),
+        el("p", {}, `Z″ = ${zc.X1} X1 + ${zc.X2} X2 + ${zc.X3} X3 + ${zc.X4} X4`),
+        el("ul", {}, el("li", {}, el("b", {}, "X1 "), "working capital ÷ total assets"), el("li", {}, el("b", {}, "X2 "), "retained earnings ÷ total assets"),
+          el("li", {}, el("b", {}, "X3 "), "operating profit (EBIT) ÷ total assets"), el("li", {}, el("b", {}, "X4 "), "book equity ÷ total liabilities")));
+      const step = (n, title, ...body) => el("div", { class: "lp-step" + (n === 2 ? " lp-step-z" : "") },
+        el("div", { class: "lp-step-head" }, el("span", { class: "lp-step-n num" }, String(n)), el("b", {}, title)), ...body);
+      const steps = el("div", { class: "lp-steps" },
+        step(1, "Health ratios", el("p", {}, "Profitability, liquidity, solvency and dependence on the government, read from each SOE's yearly accounts.")),
+        step(2, "Distress score (Altman Z″-EM)",
+          el("p", {}, "Edward Altman's credit-scoring formula for companies in emerging markets. It weights four balance-sheet ratios into one number; the higher, the healthier."),
+          scale, formula),
+        step(3, "Expected fiscal cost", el("p", {}, "The score gives an indicative rating and a chance of default (PD). PD × debt at stake (EAD) × the share the government would bear (LGD) is what the SOE could cost the budget.")),
+        step(4, "Shocks and warnings", el("p", {}, "How a fuel, exchange-rate, interest-rate or revenue shock changes the score and the cost, and which signals call for action.")));
+      const scope = el("p", { class: "lp-scope" }, "Covers non-financial SOEs; state banks and other financial SOEs need a different framework. ", go("about", "What the tool covers"));
+
+      /* 2. load data: the sky-blue drop area, the column and preview folds, then what is on screen */
+      const input = el("input", { type: "file", id: "upload", accept: ".csv,.xlsx,.xls,.txt", class: "sr-file", "aria-label": "Upload SOE financial statements, CSV or Excel" });
+      const bar = el("label", { class: "lp-search", for: "upload" },
+        uploadIcon(),
+        el("span", { class: "lp-ph" }, el("b", {}, "Drop a CSV or Excel file here"), el("span", {}, "or choose one from your computer")),
+        el("span", { class: "lp-pick" }, "Choose a file"));
+      const drop = el("div", { class: "lp-drop", id: "uploadCard" }, el("div", { class: "lp-box" }, bar, input),
+        el("p", { class: "lp-drop-note" }, "One row per SOE-year. Column names are matched to the standard schema, numbers such as 1,234 · (1,234) · 35% are read, and title rows above the table are skipped. The file is read in this browser only; nothing is sent anywhere."));
+      const handle = (file) => readUpload(file, msg);
+      input.addEventListener("change", () => { const f = input.files[0]; if (f) handle(f); input.value = ""; });
+      drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+      drop.addEventListener("dragleave", (e) => { if (!drop.contains(e.relatedTarget)) drop.classList.remove("over"); });
+      drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files[0]) handle(e.dataTransfer.files[0]); });
+      const loaded = S.key === "upload" && S.uploadNote ? el("p", { class: "lp-loaded" }, S.uploadNote) : null;
+      const folds = el("div", { class: "lp-folds" }, S.mapping ? mappingDetails(S.mapping) : null, ...pages.about.dataDetails());
+      // "Now showing", the built-in datasets and the template, in three short lines
+      const copyOf = DATASETS.report ? ["sample", "demo", "long"].find((k) => DATASETS[k] && DATASETS[k].label === DATASETS.report.label) : null;
+      const active = S.key === "report" && copyOf ? copyOf : S.key;
+      const ds = (key, label, sub) => DATASETS[key] ? el("button", { type: "button", class: "lp-chip", "aria-pressed": String(active === key), title: sub,
+        onclick: () => loadDataset(DATASETS[key].rows, DATASETS[key].label, DATASETS[key].example, key) }, label) : null;
+      const fileBtn = (label, name, getText) => {
+        const b = el("button", { type: "button", class: "lp-chip" }, (canDownload ? "⬇ " : "Copy ") + label);
+        b.addEventListener("click", async () => {
+          if (canDownload) { download(name, getText()); return; }
+          try { await navigator.clipboard.writeText(getText()); b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy " + label), 1500); } catch (e) { goTop("about"); }
+        });
+        return b;
+      };
+      const yrs = S.years.length > 1 ? `${S.years[0]}–${last(S.years)}` : String(S.years[0] ?? "");
+      const data = el("div", { class: "lp-data" }, folds,
+        el("div", { class: "lp-data-row" }, el("span", { class: "lp-data-lbl" }, "Now showing"),
+          el("span", { class: "lp-data-val" }, el("b", {}, S.label || "Loaded data"), el("span", { class: "muted" }, `${pl(S.names.length, "SOE")}, ${S.rows.length} SOE-year rows, ${yrs}`))),
+        el("div", { class: "lp-data-row" }, el("span", { class: "lp-data-lbl" }, "Or try built-in data"),
+          el("span", { class: "lp-data-val" }, DATASETS.report && !copyOf ? ds("report", "Report data", DATASETS.report.label) : null,
+            ds("sample", "Example", "SOE A and B, 2020–2024"), ds("demo", "Demo portfolio", "8 SOEs in 7 sectors"), ds("long", "Long panel", "30 SOEs, 20 years"))),
+        el("div", { class: "lp-data-row" }, el("span", { class: "lp-data-lbl" }, "Standard template"),
+          el("span", { class: "lp-data-val" }, fileBtn("Template (CSV)", "soe_tool_template.csv", templateCSV), fileBtn("Dictionary (CSV)", "soe_variable_dictionary.csv", dictionaryCSV))));
+
+      /* 3. what the tool finds in the data on screen: four questions with today's answers */
+      H.qs = el("div", { class: "lp-qs" });
+      // Restore original Analyst Home inline more/less intro; Simple view has no About section.
+      root.replaceChildren(el("div", { class: "lp" },
+        el("h2", { class: "lp-title" }, "About this tool"),
+        // the tool's purpose, method and limits, as written by the team (paragraph breaks added for reading)
+        el("div", { class: "lp-intro" },
+          el("p", {}, ...moreText(
+            "Governments often learn about the fiscal cost of a state-owned enterprise only when it asks for a bailout, builds up arrears, or calls on a guarantee. This tool helps ministries of finance, SOE monitoring units, and World Bank country teams spot those risks earlier. Using basic financial statements, it scores each SOE with the Altman Z″, a well-established measure of financial health calibrated for emerging markets, and ranks the portfolio by distress score to show which enterprises are most likely to need support from the budget. Alongside this distress score, the tool computes complementary financial indicators that provide additional context on liquidity, leverage, and operational performance. The Z″-score is then mapped to a shadow credit rating, which is used to derive an estimate of expected fiscal cost by combining the implied probability of default with sector-specific loss assumptions to express the potential government exposure as a share of GDP.",
+            "Users can also simulate how fiscal exposure changes under macroeconomic shocks including fuel price movements, exchange rate shifts, and revenue contractions, and assess risk across the portfolio as a whole. The tool does not capture every source of SOE-related fiscal risk, and pricing subsidies, uncompensated public service obligations, and quasi-fiscal deficits require additional analysis, but as a first-pass screening instrument built for environments where data is limited and capacity is stretched, it offers a practical starting point for governments that want to move from reactive crisis management to proactive fiscal risk monitoring."))),
+        // load data on the left, what the tool finds on the right
+        el("div", { class: "lp-split" },
+          el("section", { class: "lp-sec", "aria-labelledby": "lp-h-load" }, el("h3", { class: "lp-h", id: "lp-h-load" }, "Load data"), drop, loaded, msg, data),
+          el("section", { class: "lp-sec", "aria-labelledby": "lp-h-find" }, el("h3", { class: "lp-h", id: "lp-h-find" }, "What the tool finds in this data"), H.qs)),
+        // how the tool gets there, under the data so the upload box stays on the first screen
+        el("section", { class: "lp-sec", "aria-labelledby": "lp-h-calc" }, el("h3", { class: "lp-h", id: "lp-h-calc" }, "What the tool calculates"), steps, scope),
+        el("nav", { class: "lp-links", "aria-label": "More" }, go("how", "How it works, step by step"), go("report", "Report"), go("about", "About the tool and your data"))));
+    },
     render() {
-      overviewBlocks(this.H.hero, this.H.tiles, standardStress(allRows()));
+      const H = this.H, all = allRows(), rows = latestOf(all), n = rows.length, zc = zoneCounts(rows);
+      const st = standardStress(all), stress = Object.fromEntries(st.map((x) => [x.row.Entity, x]));
+      const total = sum(rows.map((r) => E.efcRow(r, S.efc.lgd, S.efc.ead, S.efc.basis).EFC));
+      const drops = st.filter((x) => x.drop).length;
+      const eB = sum(st.map((x) => last(x.base).EFC)), eS = sum(st.map((x) => last(x.str).EFC));
+      const { by } = evalTriggers(rows, stress);
+      const lv = (k) => rows.filter((r) => by[r.Entity] && by[r.Entity].level === k).length;
+      const zones = (sub) => el("span", { class: "lp-q-sub" }, sub, el("span", { class: "lp-zones", role: "img", "aria-label": `${zc.Distress} in distress, ${zc.Grey} in the grey zone, ${zc.Safe} safe` },
+        ...[["Distress", "d"], ["Grey", "g"], ["Safe", "s"]].filter(([z]) => zc[z]).map(([z, c]) => el("i", { class: "z-" + c, style: `flex:${zc[z]}` }))));
+      // four rows per card (question, answer, what it means, where to go) so the answers line up across cards
+      const q = (tab, ask, value, unit, sub, dest) => el("a", { class: "lp-q", href: "#view-" + tab, onclick: (e) => { e.preventDefault(); goTop(tab); } },
+        el("span", { class: "lp-q-ask" }, ask),
+        el("span", { class: "lp-q-val" }, el("b", { class: "num" }, value), unit ? el("small", {}, unit) : null),
+        typeof sub === "string" ? el("span", { class: "lp-q-sub" }, sub) : sub,
+        el("span", { class: "lp-q-go" }, "Open " + dest));
+      const watch = lv("watch");
+      const rise = eB > 0 ? eS / eB - 1 : NaN;
+      put(H.qs,
+        q("altman", "Which SOEs are in trouble?", String(zc.Distress + zc.Grey), `of ${n}`, zones(`in distress or the grey zone, ${zc.Distress} of them in distress`), "Distress Indicator"),
+        q("efc", "What could they cost the budget?", money(total), CUR, S.gdp ? `expected fiscal cost, ${pctS(total / S.gdp)} of GDP` : "expected fiscal cost, from the latest accounts", "Expected Fiscal Cost"),
+        q("shock", "What if a shock hits?", String(drops), `of ${n}`, `fall a risk zone under the standard stress` + (ok(rise) && rise > 0.005 ? `; expected cost rises ${pct0(rise)} by year ${CFG.MC_HORIZON_YEARS}` : ""), "Shock Scenarios"),
+        q("warning", "What needs action now?", String(lv("alert")), `of ${n}`, `have an alert signal` + (watch ? `, and ${watch} more ${watch === 1 ? "is" : "are"} on watch` : ""), "Early Warning"));
     },
   };
   function readUpload(file, msg) {
@@ -894,8 +1103,9 @@
       const bad = co.filter((r) => reqNum.some((c) => !ok(r[c]))).length;
       S.mapping = { report: mp.report };
       S.uploadNote = `✓ Loaded ${pl(uniq(co.map((r) => r.Entity)).length, "SOE")}, ${co.length} SOE-year rows from ${file.name}.` + (headerNote.trim() ? " " + headerNote.trim() : "") + (merged.meta && merged.meta.sheets.length ? ` Supplementary sheets: ${merged.meta.sheets.join(", ")}.` : "") + (merged.meta && merged.meta.conflicts.length ? ` ${merged.meta.conflicts.length} support value(s) need reconciliation.` : "") + (bad ? ` ${bad} row(s) have non-numeric or missing required values — check the data preview below.` : "");
+      const fromSimple = SIMPLE_TABS.has(S.tab); // an upload made in the Simple view stays there
       loadDataset(merged.rows, file.name, false, "upload");
-      showTab("home", true);
+      showTab(fromSimple ? "simple" : "home", true);
     };
     const fail = (e) => msg.replaceChildren(el("div", { class: "alert-box warn", style: "margin-top:10px" }, `Couldn't read that file: ${e}`));
     const take = (rows, how) => { const f = E.frameFromRows(rows); headerNote = (how ? how + " " : "") + (f.header ? `Header found on row ${f.header + 1}; the ${pl(f.header, "row")} above it skipped.` : ""); done(f.records); };
@@ -997,25 +1207,76 @@
       el("span", { class: "lt" }, "n/a with a reason: the ratio is suppressed because equity, EBITDA or EBIT is negative, and counts as an alert.")], "");
     return { table: el("div", { class: "tbl-wrap" }, t), legend, scored };
   }
+  /** One small chart card for a ratio: label, status in words for the latest year, a line over the years with the
+   *  alert and good cut-offs, one plain sentence. hist = one SOE's enriched rows, oldest first.
+   *  kpiMini(hist, key, { na: true }) draws no chart (the data cannot give the ratio at all).
+   *  The chart is measured, so call root.draw() once the element is in the document (and again on resize). */
+  function kpiMini(hist, key, opt = {}) {
+    const sp = SPEC[key], root = el("div", { class: "kpi-mini", "data-kpi": key });
+    const vals = hist.map((r) => r[key]), xs = hist.map((r) => r.Year);
+    const na = !!opt.na || !vals.some(ok), lastRow = hist[hist.length - 1];
+    const head = el("div", { class: "kpi-mini-head" }, el("h4", {}, sp.label));
+    const chart = el("div", { class: "chart" });
+    const plain = el("p", { class: "kpi-plain" }, CFG.KPI_PLAIN[key] || sp.description);
+    root.draw = () => {};
+    if (na) {
+      root.setAttribute("data-na", "1");
+      head.appendChild(stChip("none", "No data"));
+      root.append(head, el("p", { class: "kpi-desc kpi-mini-msg" }, missingKpiMessage(key)), plain);
+      return root;
+    }
+    const s0 = lastRow ? kpiStatus(lastRow, key) : { st: null };
+    let note = null;
+    if (!lastRow || (!ok(lastRow[key]) && s0.why)) { head.appendChild(stChip("none", "Not shown")); note = s0.why ? `${lastRow.Year}: ${s0.why}` : null; }
+    else if (!ok(lastRow[key])) { head.appendChild(stChip("none", "Not shown")); note = `${lastRow.Year}: not reported`; }
+    else if (s0.st) head.appendChild(stChip(s0.st));
+    else head.appendChild(stChip("none", "No data"));
+    root.append(head, ...(note ? [el("div", { class: "kpi-mini-note" }, note)] : []), chart, plain);
+    root.draw = () => {
+      const ent = lastRow ? lastRow.Entity : "";
+      lines(chart, xs, [{ vals, cls: "ln", dot: "hl", lastDot: "now", label: sp.label }], {
+        h: 150, L: 40, R: 38, yFmt: kpiTick(key),
+        hlines: [{ y: sp.red_cut, cls: "thr-crit", label: "alert", include: true }, { y: sp.green_cut, cls: "thr-good", label: "good", include: true }],
+        tipTitle: (i) => `${ent} · ${xs[i]}`,
+        tip: (i) => {
+          if (!ok(vals[i])) { const why = kpiStatus(hist[i], key).why; return [["n/a", why ? `not shown: ${why}` : "not reported"]]; }
+          const s2 = RAG[E.classify(vals[i], key)[0]];
+          return [[kpiFmt(key, vals[i]), sp.label], [STLABEL[s2] || "—", cutText(key)]];
+        },
+        naMarks: true,
+      });
+      // when the two cut-offs sit close together their labels would overlap: push them apart
+      const tl = [...chart.querySelectorAll("svg text")].filter((t) => t.textContent === "alert" || t.textContent === "good").sort((a, b) => +a.getAttribute("y") - +b.getAttribute("y"));
+      if (tl.length === 2) {
+        const y0 = +tl[0].getAttribute("y"), y1 = +tl[1].getAttribute("y"), gap = y1 - y0;
+        if (gap < 12) { tl[0].setAttribute("y", y0 - (12 - gap) / 2); tl[1].setAttribute("y", y1 + (12 - gap) / 2); }
+      }
+    };
+    return root;
+  }
   pages.kpi = {
     build(root) {
       const st = S.kpi, H = (this.H = {});
       if (!S.years.includes(st.from)) st.from = S.years[0];
       if (!S.years.includes(st.to)) st.to = last(S.years);
-      const rowsK = () => F().filter((r) => r.Year >= st.from && r.Year <= st.to);
+      const rowsK = () => (st.view === "trend" ? F() : F().filter((r) => r.Year >= st.from && r.Year <= st.to));
       this.rowsK = rowsK;
       const avail = E.availableKpis(rowsK());
       this.avail = avail;
       const tools = el("div", { class: "row-ctl" },
-        el("div", { class: "fld" }, el("span", { class: "lbl" }, "View"), seg([["trend", "Trend for one SOE"], ["compare", "Compare across SOEs"], ["scorecard", "Full scorecard"]], st.view, (v) => { st.view = v; rebuild(); })),
-        S.years.length > 1 ? yearRangeCtl(S.years, st.from, st.to, (f, t) => { st.from = f; st.to = t; rebuild(); }) : null);
-      const head = pageHead("PERFORMANCE MONITORING", "KPI Dashboard", "Profitability, liquidity, solvency, and fiscal-dependency ratios. Pick a ratio from each column's dropdown — thresholds are illustrative, pending recalibration.");
+        el("div", { class: "fld" }, el("span", { class: "lbl" }, "View"), seg([["trend", "One SOE"], ["compare", "Compare across SOEs"], ["scorecard", "Full scorecard"]], st.view, (v) => {
+          st.view = v;
+          if (v === "trend") { st.from = S.years[0]; st.to = last(S.years); } // the one-SOE view draws every year
+          rebuild();
+        })),
+        st.view !== "trend" && S.years.length > 1 ? yearRangeCtl(S.years, st.from, st.to, (f, t) => { st.from = f; st.to = t; rebuild(); }) : null);
+      const head = pageHead("PERFORMANCE MONITORING", "KPI Dashboard", "Profitability, liquidity, solvency and fiscal-dependency ratios, one group at a time. Pick an SOE and a group. Thresholds are illustrative, pending recalibration.");
       const foot = el("div", { class: "foot" },
         el("div", {}, el("b", {}, "Thresholds. "), "Illustrative IMF SOE Health Check Tool-style red/amber/green cuts — provisional starting points, not calibrated to a specific country sample."),
         el("div", {}, el("b", {}, "Suppressed ratios. "), "ROE, Debt/Equity, Debt/EBITDA, Depreciation/EBITDA and the effective tax rate show n/a when equity, EBITDA or EBIT is negative — the ratio's sign flips and would otherwise read as good. The scorecard counts these as alerts, as the guidance note recommends."));
       H.out = el("div");
-      H.strip = statStrip();
-      root.replaceChildren(head, H.strip, el("div", { class: "card", style: "margin-bottom:16px" }, tools), H.out, foot);
+      H.strip = st.view === "compare" ? statStrip() : null;
+      root.replaceChildren(head, ...(H.strip ? [H.strip] : []), el("div", { class: "card", style: "margin-bottom:16px" }, tools), H.out, foot);
       // Keep all views selectable even if none of their KPI source columns exists.
       // Computable KPIs (this.avail) are still used solely for portfolio statistics.
       if (st.view === "trend") this.buildTrend();
@@ -1028,22 +1289,30 @@
     // Keep this.avail for computing valid portfolio statistics only.
     catKpis(cat) { return CFG.KPI_CATEGORIES[cat].slice(); },
     buildTrend() {
-      const st = S.kpi, H = this.H, names = uniq(this.rowsK().map((r) => r.Entity)).sort();
+      const st = S.kpi, H = this.H, names = uniq(F().map((r) => r.Entity)).sort();
       if (!names.includes(st.soe)) st.soe = names[0];
-      H.cards = {};
-      const grid = el("div", { class: "grid4" });
-      CFG.CATEGORY_ORDER.forEach((cat) => {
-        const ks = this.catKpis(cat), c = card(CFG.CATEGORY_LABELS[cat], null, null, "top");
-        if (!ks.length) { c.body.appendChild(el("p", { class: "kpi-desc" }, "No ratios available in this category for the current data.")); grid.appendChild(c.root); return; }
-        if (!ks.includes(st.trend[cat])) st.trend[cat] = ks.find((k) => this.avail.includes(k)) || ks[0];
-        const chart = el("div", { class: "chart" }), desc = el("p", { class: "kpi-desc" }), btn = el("div");
-        c.body.append(fSelect("Ratio", ks.map((k) => [k, kpiTitle(k)]), st.trend[cat], (v) => { st.trend[cat] = v; this.render(); }), chart, desc, btn);
-        H.cards[cat] = { chart, desc, btn };
-        grid.appendChild(c.root);
-      });
-      H.out.replaceChildren(el("div", { class: "row-ctl", style: "margin-bottom:12px" }, fSelect("SOE", names, st.soe, (v) => { st.soe = v; this.render(); })), grid,
-        legendRow([legendItem(LG.now, "Latest year"), legendItem(LG.hl, "Earlier years"), legendItem(LG.thrC, "Alert cutoff"), legendItem(LG.thrG, "Good cutoff"),
-          el("span", { class: "lt" }, "Same chart for any number of years; with more than 15 years only the latest point is marked. A gap means the ratio is n/a that year.")], ""));
+      if (!CFG.CATEGORY_ORDER.includes(st.group)) st.group = CFG.CATEGORY_ORDER[0];
+      H.explain = el("div", { id: "kpi-explain" });
+      H.minisBox = el("div", { id: "kpi-minis" });
+      H.btn = el("div", { class: "kpi-csv" });
+      H.minis = [];
+      const fill = () => { this.fillTrend(); this.render(); };
+      H.out.replaceChildren(
+        el("div", { class: "row-ctl", style: "margin-bottom:14px" },
+          fSelect("SOE", names, st.soe, (v) => { st.soe = v; fill(); }, { id: "kpi-soe" }),
+          fSelect("Group", CFG.CATEGORY_ORDER.map((c) => [c, CFG.CATEGORY_LABELS[c]]), st.group, (v) => { st.group = v; fill(); }, { id: "kpi-group" })),
+        H.explain, H.minisBox, H.btn);
+      this.fillTrend();
+    },
+    /** explanation, one mini chart per ratio of the group, and the group's CSV for the selected SOE */
+    fillTrend() {
+      const st = S.kpi, H = this.H, g = st.group, ex = CFG.CATEGORY_EXPLAIN[g] || {};
+      const hist = F().filter((r) => r.Entity === st.soe).sort((a, b) => a.Year - b.Year);
+      const keys = this.catKpis(g), have = E.availableKpis(F(), g);
+      H.explain.replaceChildren(el("h3", {}, CFG.CATEGORY_LABELS[g]), el("p", { class: "kpi-question" }, ex.question || ""), el("p", {}, ex.text || ""), el("p", { class: "kpi-how" }, CFG.KPI_HOW_TO_READ));
+      H.minis = keys.map((k) => kpiMini(hist, k, have.includes(k) ? {} : { na: true }));
+      H.minisBox.replaceChildren(...H.minis);
+      H.btn.replaceChildren(dataButtons(() => toCSV(["Entity", "Sector", "Year", ...keys], hist.map((r) => [r.Entity, r.Sector, r.Year, ...keys.map((k) => (ok(r[k]) ? r[k] : ""))])), `${st.soe}_${g}.csv`));
     },
     buildCompare() {
       const st = S.kpi, H = this.H;
@@ -1073,6 +1342,7 @@
       H.out.replaceChildren(c.root);
     },
     renderStrip() {
+      if (!this.H.strip) return;
       const av = this.avail, latest = latestOf(this.rowsK()), n = latest.length;
       const many = av.length ? latest.filter((r) => av.filter((k) => kpiStatus(r, k).st === "alert").length >= Math.ceil(av.length / 2)).length : null;
       const medTile = (k, label) => {
@@ -1093,30 +1363,7 @@
       const st = S.kpi, H = this.H;
       this.renderStrip();
       if (st.view === "trend") {
-        const d = this.rowsK().filter((r) => r.Entity === st.soe).sort((a, b) => a.Year - b.Year);
-        for (const cat in H.cards) {
-          const k = st.trend[cat], { chart, desc, btn } = H.cards[cat];
-          const sp = SPEC[k], xs = d.map((r) => r.Year), vals = d.map((r) => r[k]);
-          desc.textContent = sp.description;
-          if (!vals.some(ok)) {
-            chart.replaceChildren(el("p", { class: "kpi-desc" }, missingKpiMessage(k))); btn.replaceChildren(); continue;
-          }
-          if (d.length < 2) { chart.replaceChildren(el("p", { class: "kpi-desc" }, `Only one year of data for ${st.soe} — need at least two to plot a trend.`)); btn.replaceChildren(); continue; }
-          // one chart for any number of years: every year in the range on the x-axis (gaps where the ratio is n/a),
-          // the latest year highlighted and labelled, dashed lines at the alert and good cutoffs
-          lines(chart, xs, [{ vals, cls: "ln", dot: "hl", lastDot: "now", label: sp.label }], {
-            h: 200, L: 46, R: 58, yFmt: kpiTick(k),
-            hlines: [{ y: sp.red_cut, cls: "thr-crit", include: true }, { y: sp.green_cut, cls: "thr-good", include: true }],
-            tipTitle: (i) => `${st.soe} · ${xs[i]}`,
-            tip: (i) => {
-              if (!ok(vals[i])) { const why = kpiStatus(d[i], k).why; return [["n/a", why ? `suppressed: ${why}` : "not reported"]]; }
-              const s2 = RAG[E.classify(vals[i], k)[0]];
-              return [[kpiFmt(k, vals[i]), sp.label], [STLABEL[s2] || "—", cutText(k)]];
-            },
-            endLabel: { series: 0, fmt: (v) => kpiFmt(k, v) }, naMarks: true,
-          });
-          btn.replaceChildren(dataButtons(() => toCSV(["Entity", "Sector", "Year", k], d.map((r) => [r.Entity, r.Sector, r.Year, r[k]])), `${st.soe}_${k}_trend.csv`));
-        }
+        (H.minis || []).forEach((m) => m.draw());
       } else if (st.view === "compare") {
         const keys = CFG.CATEGORY_ORDER.flatMap((cat) => this.catKpis(cat));
         const base = periodRows(this.rowsK(), st, keys);
@@ -1164,7 +1411,7 @@
   pages.altman = {
     build(root) {
       const st = S.alt, H = (this.H = {});
-      const head = pageHead("FINANCIAL DISTRESS SIGNAL", "Altman Z-EM Score", "The four components behind the Altman Z″-EM score, the score itself, and where each SOE sits in the distress / grey / safe distribution. Hover the i icons for plain-language definitions.");
+      const head = pageHead("FINANCIAL DISTRESS SIGNAL", "Distress Indicator", "One distress score per SOE, built from four health checks on its accounts (the Altman Z″-EM score): can it pay this year's bills, has it built up savings, does the business make money, and how thick is its equity cushion. The score falls into three zones: safe, grey and distress. Hover the i icons for plain-language definitions.");
       H.out = el("div");
       const c = CFG.ZEM_COEFFICIENTS;
       const foot = el("div", { class: "foot" }, el("div", {}, el("b", {}, "Z-EM score. "), `Z = ${c.X1}·X1 + ${c.X2}·X2 + ${c.X3}·X3 + ${c.X4}·X4${CFG.ZEM_CONSTANT ? " + " + CFG.ZEM_CONSTANT : ""} (no constant — Eidelman convention). Z ≤ ${CFG.Z_DISTRESS_CUTOFF} distress, ${CFG.Z_DISTRESS_CUTOFF}–${CFG.Z_SAFE_CUTOFF} grey zone, > ${CFG.Z_SAFE_CUTOFF} safe. The rating is an indicative cohort mapping for reference only. For SOEs with large government transfers the unadjusted score is more likely to overstate than understate health.`));
@@ -1182,7 +1429,7 @@
       if (yrs.length > 2) ctl.append(fSelect("From", yrs, st.from, (v) => { st.from = Math.min(v, st.to); this.render(); }, { num: true }), fSelect("To", yrs, st.to, (v) => { st.to = Math.max(v, st.from); this.render(); }, { num: true }));
       H.charts = {};
       const grid = el("div", { class: "grid3" });
-      ["X1", "X2", "X3", "X4", "Z_EM"].forEach((k) => {
+      ["Z_EM", "X1", "X2", "X3", "X4"].forEach((k) => {
         const chart = el("div", { class: "chart" });
         const c = el("div", { class: "card top" }, el("div", { class: "card-head", style: "margin-bottom:6px" }, el("div", {}, el("h3", {}, COMP_TITLES[k], info(CFG.GLOSSARY[GLOSS[k]] || "")))), chart);
         if (k === "Z_EM") c.insertBefore(legendRow([legendItem(LG.thrC, `Distress (${CFG.Z_DISTRESS_CUTOFF})`), legendItem(LG.thrW, `Safe threshold (${CFG.Z_SAFE_CUTOFF})`)]), chart);
@@ -1274,175 +1521,264 @@
   /* =====================================================================
      EXPECTED FISCAL COST
      ===================================================================== */
-  /* World Bank World Development Indicators: GDP (current LCU), NY.GDP.MKTP.CN.
-   * GDP raw values are in full local currency units; S.gdp is always kept in
-   * the same numeric scale as the uploaded financial statements (raw / SC).
-   * No FX conversion is guessed, and GDP is applied only after explicit review.
-   */
-  const GDP_UNIT_FACTORS = { statements: null, units: 1, thousand: 1e3, million: 1e6, billion: 1e9 };
-  const GDP_FALLBACK_COUNTRIES = [
-    ["SEN", "Senegal", "West African CFA franc"], ["CIV", "Côte d'Ivoire", "West African CFA franc"],
-    ["GHA", "Ghana", "Ghanaian new cedi"], ["NGA", "Nigeria", "Nigerian naira"],
-    ["CMR", "Cameroon", "Central African CFA franc"], ["KEN", "Kenya", "Kenyan shilling"],
-    ["ZAF", "South Africa", "South African rand"], ["USA", "United States", "U.S. dollar"],
-    ["KOR", "Korea, Rep.", "Korean won"], ["FRA", "France", "Euro"]
-  ];
-  const GDP_CUR_CODE = {
-    "west african cfa franc": "XOF", "cfa franc bceao": "XOF", "central african cfa franc": "XAF",
-    "cfa franc beac": "XAF", "us dollar": "USD", "u.s. dollar": "USD", "united states dollar": "USD",
-    "euro": "EUR", "korean won": "KRW", "ghanaian new cedi": "GHS", "ghanaian cedi": "GHS",
-    "nigerian naira": "NGN", "kenyan shilling": "KES", "south african rand": "ZAR",
-    "japanese yen": "JPY", "pound sterling": "GBP", "british pound": "GBP", "indian rupee": "INR",
-    "canadian dollar": "CAD", "chinese yuan": "CNY", "australian dollar": "AUD",
+  /* Country GDP from the World Bank's World Development Indicators, in one of two series:
+   *   NY.GDP.MKTP.CN  GDP (current LCU)  — the country's own currency
+   *   NY.GDP.MKTP.CD  GDP (current US$)
+   * Picking a country and a year looks GDP up and fills it in automatically; the units list then only sets how
+   * the number is shown and typed. S.gdp is always kept in the statements' own scale (raw / SC).
+   * No FX conversion is guessed: a GDP in another currency than the statements is filled in but not used
+   * until the user ticks "use it anyway". */
+  const GDP_SERIES = {
+    CN: { code: "NY.GDP.MKTP.CN", name: "GDP (current LCU)" },
+    CD: { code: "NY.GDP.MKTP.CD", name: "GDP (current US$)" },
   };
+  // World Bank economies: ISO3 | name as the World Bank writes it | ISO 4217 code of the currency of its LCU series.
+  // Kept in the page because the World Bank's country list carries no currency, and so the list works offline.
+  const GDP_COUNTRIES = ("AFG|Afghanistan|AFN;ALB|Albania|ALL;DZA|Algeria|DZD;ASM|American Samoa|USD;AND|Andorra|EUR;AGO|Angola|AOA;" +
+    "ATG|Antigua and Barbuda|XCD;ARG|Argentina|ARS;ARM|Armenia|AMD;ABW|Aruba|AWG;AUS|Australia|AUD;AUT|Austria|EUR;AZE|Azerbaijan|AZN;" +
+    "BHS|Bahamas, The|BSD;BHR|Bahrain|BHD;BGD|Bangladesh|BDT;BRB|Barbados|BBD;BLR|Belarus|BYN;BEL|Belgium|EUR;BLZ|Belize|BZD;BEN|Benin|XOF;" +
+    "BMU|Bermuda|BMD;BTN|Bhutan|BTN;BOL|Bolivia|BOB;BIH|Bosnia and Herzegovina|BAM;BWA|Botswana|BWP;BRA|Brazil|BRL;" +
+    "VGB|British Virgin Islands|USD;BRN|Brunei Darussalam|BND;BGR|Bulgaria|EUR;BFA|Burkina Faso|XOF;BDI|Burundi|BIF;CPV|Cabo Verde|CVE;" +
+    "KHM|Cambodia|KHR;CMR|Cameroon|XAF;CAN|Canada|CAD;CYM|Cayman Islands|KYD;CAF|Central African Republic|XAF;TCD|Chad|XAF;" +
+    "CHI|Channel Islands|GBP;CHL|Chile|CLP;CHN|China|CNY;COL|Colombia|COP;COM|Comoros|KMF;COD|Congo, Dem. Rep.|CDF;COG|Congo, Rep.|XAF;" +
+    "CRI|Costa Rica|CRC;CIV|Cote d'Ivoire|XOF;HRV|Croatia|EUR;CUB|Cuba|CUP;CUW|Curacao|ANG;CYP|Cyprus|EUR;CZE|Czechia|CZK;DNK|Denmark|DKK;" +
+    "DJI|Djibouti|DJF;DMA|Dominica|XCD;DOM|Dominican Republic|DOP;ECU|Ecuador|USD;EGY|Egypt, Arab Rep.|EGP;SLV|El Salvador|USD;" +
+    "GNQ|Equatorial Guinea|XAF;ERI|Eritrea|ERN;EST|Estonia|EUR;SWZ|Eswatini|SZL;ETH|Ethiopia|ETB;FRO|Faroe Islands|DKK;FJI|Fiji|FJD;" +
+    "FIN|Finland|EUR;FRA|France|EUR;PYF|French Polynesia|XPF;GAB|Gabon|XAF;GMB|Gambia, The|GMD;GEO|Georgia|GEL;DEU|Germany|EUR;GHA|Ghana|GHS;" +
+    "GIB|Gibraltar|GIP;GRC|Greece|EUR;GRL|Greenland|DKK;GRD|Grenada|XCD;GUM|Guam|USD;GTM|Guatemala|GTQ;GIN|Guinea|GNF;GNB|Guinea-Bissau|XOF;" +
+    "GUY|Guyana|GYD;HTI|Haiti|HTG;HND|Honduras|HNL;HKG|Hong Kong SAR, China|HKD;HUN|Hungary|HUF;ISL|Iceland|ISK;IND|India|INR;" +
+    "IDN|Indonesia|IDR;IRN|Iran, Islamic Rep.|IRR;IRQ|Iraq|IQD;IRL|Ireland|EUR;IMN|Isle of Man|GBP;ISR|Israel|ILS;ITA|Italy|EUR;" +
+    "JAM|Jamaica|JMD;JPN|Japan|JPY;JOR|Jordan|JOD;KAZ|Kazakhstan|KZT;KEN|Kenya|KES;KIR|Kiribati|AUD;PRK|Korea, Dem. People's Rep.|KPW;" +
+    "KOR|Korea, Rep.|KRW;XKX|Kosovo|EUR;KWT|Kuwait|KWD;KGZ|Kyrgyz Republic|KGS;LAO|Lao PDR|LAK;LVA|Latvia|EUR;LBN|Lebanon|LBP;" +
+    "LSO|Lesotho|LSL;LBR|Liberia|LRD;LBY|Libya|LYD;LIE|Liechtenstein|CHF;LTU|Lithuania|EUR;LUX|Luxembourg|EUR;MAC|Macao SAR, China|MOP;" +
+    "MDG|Madagascar|MGA;MWI|Malawi|MWK;MYS|Malaysia|MYR;MDV|Maldives|MVR;MLI|Mali|XOF;MLT|Malta|EUR;MHL|Marshall Islands|USD;" +
+    "MRT|Mauritania|MRU;MUS|Mauritius|MUR;MEX|Mexico|MXN;FSM|Micronesia, Fed. Sts.|USD;MDA|Moldova|MDL;MCO|Monaco|EUR;MNG|Mongolia|MNT;" +
+    "MNE|Montenegro|EUR;MAR|Morocco|MAD;MOZ|Mozambique|MZN;MMR|Myanmar|MMK;NAM|Namibia|NAD;NRU|Nauru|AUD;NPL|Nepal|NPR;" +
+    "NLD|Netherlands|EUR;NCL|New Caledonia|XPF;NZL|New Zealand|NZD;NIC|Nicaragua|NIO;NER|Niger|XOF;NGA|Nigeria|NGN;" +
+    "MKD|North Macedonia|MKD;MNP|Northern Mariana Islands|USD;NOR|Norway|NOK;OMN|Oman|OMR;PAK|Pakistan|PKR;PLW|Palau|USD;PAN|Panama|PAB;" +
+    "PNG|Papua New Guinea|PGK;PRY|Paraguay|PYG;PER|Peru|PEN;PHL|Philippines|PHP;POL|Poland|PLN;PRT|Portugal|EUR;PRI|Puerto Rico|USD;" +
+    "QAT|Qatar|QAR;ROU|Romania|RON;RUS|Russian Federation|RUB;RWA|Rwanda|RWF;WSM|Samoa|WST;SMR|San Marino|EUR;" +
+    "STP|Sao Tome and Principe|STN;SAU|Saudi Arabia|SAR;SEN|Senegal|XOF;SRB|Serbia|RSD;SYC|Seychelles|SCR;SLE|Sierra Leone|SLE;" +
+    "SGP|Singapore|SGD;SXM|Sint Maarten (Dutch part)|ANG;SVK|Slovak Republic|EUR;SVN|Slovenia|EUR;SLB|Solomon Islands|SBD;SOM|Somalia|SOS;" +
+    "ZAF|South Africa|ZAR;SSD|South Sudan|SSP;ESP|Spain|EUR;LKA|Sri Lanka|LKR;KNA|St. Kitts and Nevis|XCD;LCA|St. Lucia|XCD;" +
+    "MAF|St. Martin (French part)|EUR;VCT|St. Vincent and the Grenadines|XCD;SDN|Sudan|SDG;SUR|Suriname|SRD;SWE|Sweden|SEK;" +
+    "CHE|Switzerland|CHF;SYR|Syrian Arab Republic|SYP;TJK|Tajikistan|TJS;TZA|Tanzania|TZS;THA|Thailand|THB;TLS|Timor-Leste|USD;" +
+    "TGO|Togo|XOF;TON|Tonga|TOP;TTO|Trinidad and Tobago|TTD;TUN|Tunisia|TND;TUR|Turkiye|TRY;TKM|Turkmenistan|TMT;" +
+    "TCA|Turks and Caicos Islands|USD;TUV|Tuvalu|AUD;UGA|Uganda|UGX;UKR|Ukraine|UAH;ARE|United Arab Emirates|AED;GBR|United Kingdom|GBP;" +
+    "USA|United States|USD;URY|Uruguay|UYU;UZB|Uzbekistan|UZS;VUT|Vanuatu|VUV;VEN|Venezuela, RB|VES;VNM|Viet Nam|VND;" +
+    "VIR|Virgin Islands (U.S.)|USD;PSE|West Bank and Gaza|ILS;YEM|Yemen, Rep.|YER;ZMB|Zambia|ZMW;ZWE|Zimbabwe|ZWG")
+    .split(";").map((s) => s.split("|"));
+  const GDP_CUR_NAME = { XOF: "CFA franc (XOF)", XAF: "CFA franc (XAF)", USD: "US dollars", EUR: "euros" };
+  const gdpCurName = (c) => GDP_CUR_NAME[c] || c || "local currency";
+  const GDP_UNIT_FACTORS = { statements: null, units: 1, thousand: 1e3, million: 1e6, billion: 1e9 };
+  const GDP_CACHE = new Map(); // "CN|SEN|2024" → value in full currency units, or null when the World Bank has none
   const gdpUnitSize = (u) => u === "statements" ? SC : (GDP_UNIT_FACTORS[u] || 1);
-  const gdpNumber = (v) => Number(v).toLocaleString("en-US", {maximumFractionDigits: 4});
-  function gdpCurrencyStatus(countryCurrency) {
-    const dst=String(CUR || "").trim().toUpperCase(), local=String(countryCurrency||"").trim().toLowerCase();
-    const wb=GDP_CUR_CODE[local] || null;
-    if (!dst || dst==="LCU" || dst==="LOCAL CURRENCY" || dst==="NATIONAL CURRENCY") return "unknown";
-    if (/^(FCFA|CFA|CFA FRANC)$/.test(dst)) return wb==="XOF" || wb==="XAF" ? "match" : "mismatch";
-    if (dst==="XOF" || dst==="XAF") return dst===wb ? "match" : "mismatch";
-    if (!wb) return "unknown";
-    return dst===wb ? "match" : "mismatch";
+  const gdpNumber = (v) => { const a = Math.abs(v); return Number(v).toLocaleString("en-US", { maximumFractionDigits: a >= 1e6 ? 0 : a >= 100 ? 2 : 4 }); };
+  const gdpBig = (v) => { const a = Math.abs(v); return a >= 1e12 ? fmt(v / 1e12, 2) + " tn" : a >= 1e9 ? fmt(v / 1e9, 2) + " bn" : a >= 1e6 ? fmt(v / 1e6, 1) + " m" : gdpNumber(v); };
+  const foldAccents = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").trim().toLowerCase();
+  /** the statements' currency as a code: "CFA" for FCFA / CFA franc (either zone), else an ISO code, or null when not stated */
+  function stmtCurrency() {
+    const u = String(CUR || "").trim().toUpperCase().replace(/\./g, "");
+    if (!u || /^(LCU|LOCAL CURRENCY|NATIONAL CURRENCY)$/.test(u)) return null;
+    if (/^(F ?CFA|CFA|CFA ?F|CFA FRANCS?|FRANCS? CFA)$/.test(u)) return "CFA";
+    if (/^(US ?\$|\$|USD|US DOLLARS?|DOLLARS?)$/.test(u)) return "USD";
+    if (/^(€|EUR|EUROS?)$/.test(u)) return "EUR";
+    return /^[A-Z]{3}$/.test(u) ? u : null;
+  }
+  function gdpCurrencyStatus(gdpCur) {
+    const s = stmtCurrency();
+    if (!s || !gdpCur) return "unknown";
+    if (s === "CFA") return gdpCur === "XOF" || gdpCur === "XAF" ? "match" : "mismatch";
+    return s === gdpCur ? "match" : "mismatch";
+  }
+  /** a Country column in the data (ISO3 code or World Bank name) picks the country for the user */
+  function dataCountry() {
+    const raw = foldAccents((S.rows.find((r) => r.Country) || {}).Country);
+    if (!raw) return "";
+    const hit = GDP_COUNTRIES.find(([c, n]) => c.toLowerCase() === raw || foldAccents(n) === raw || foldAccents(n).replace(/,.*$/, "") === raw);
+    return hit ? hit[0] : "";
+  }
+  const gdpKey = (series, country, year) => `${series}|${country}|${year}`;
+  /** GDP from the IMF World Economic Outlook table in the page (DATA.gdp, assets/weo_gdp.json), in full currency units:
+      the year asked for, else the nearest earlier year the table has; { value, year } or null (also when the page has no table) */
+  function gdpTable(series, country, year) {
+    const t = DATA.gdp && DATA.gdp[series] && DATA.gdp[series][country], y = Number(year);
+    if (!t || !Number.isFinite(y)) return null;
+    const ys = Object.keys(t).map(Number).filter((k) => k <= y && t[k] > 0);
+    if (!ys.length) return null;
+    const best = Math.max(...ys);
+    return { value: t[best], year: String(best) };
+  }
+  /** true when the table has this very year, so the figure needs no request */
+  const gdpExact = (series, country, year) => { const t = gdpTable(series, country, year); return !!t && t.year === String(year); };
+  /** where an applied GDP came from, for the labels */
+  const gdpSourceName = (src) => src && src.kind === "weo" && DATA.gdp ? "IMF World Economic Outlook, " + DATA.gdp.vintage : "World Bank";
+  /** the one country whose currency the statements are in (ISO3), or "" when it is ambiguous (CFA, USD, EUR, ...) or not stated */
+  function countryFromCurrency() {
+    const c = stmtCurrency();
+    if (!c || !/^[A-Z]{3}$/.test(c)) return "";
+    const hits = GDP_COUNTRIES.filter((x) => x[2] === c);
+    return hits.length === 1 ? hits[0][0] : "";
+  }
+  /** one World Bank GDP figure (year as a string) in full currency units, or null when it has none; cached in
+      GDP_CACHE; rejects when the API cannot be reached. Used by the GDP field below and by the Simple view. */
+  async function gdpFetch(series, country, year) {
+    const key = gdpKey(series, country, year);
+    const tab = gdpTable(series, country, year);
+    if (tab && tab.year === String(year)) return tab.value; // from the saved IMF table: no request
+    if (GDP_CACHE.has(key)) return GDP_CACHE.get(key);
+    const url = `https://api.worldbank.org/v2/country/${encodeURIComponent(country)}/indicator/${GDP_SERIES[series].code}?date=${encodeURIComponent(year)}&format=json&source=2`;
+    const response = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!response.ok) throw Error("World Bank API status " + response.status);
+    const data = await response.json();
+    const row = Array.isArray(data) && Array.isArray(data[1]) ? data[1].find((r) => r && String(r.date) === year && Number.isFinite(r.value)) : null;
+    const value = row ? Number(row.value) : null;
+    GDP_CACHE.set(key, value);
+    return value;
   }
   function gdpField(onChange) {
-    const id = nid("gdp"), countryId=nid("gdp-country"), yearId=nid("gdp-year"), unitId=nid("gdp-units");
-    const container = el("div", {class:"fld gdp-control"});
-    const label=el("label", {for:id}, el("span", {}, `Country GDP${CUR ? " (" + CUR + ")" : ""}`,
-      info("GDP for fiscal-risk ratios: nominal GDP in the same currency and scale as the SOE statements. World Bank GDP current LCU is full currency units; verify and apply the conversion below.")));
-    const unitOptions = [
-      ["statements", `Same as statements (${(S.rows.find(r=>r.Units)||{}).Units || "full currency units"})`],
-      ["units", "Full local currency units"], ["thousand", "Thousands (10³)"],
-      ["million", "Millions (10⁶)"], ["billion", "Billions (10⁹)"]];
-    const unitSel=el("select", {id:unitId, "aria-label":"GDP input units"},
-      unitOptions.map(([value,t])=>el("option", {value}, t)));
-    unitSel.value=S.gdpInputUnit || "statements";
-    const inp = el("input", {type:"number",id,min:"0",step:"any",placeholder:"Enter GDP, then select units"});
-    const hint = el("small", {}, "GDP is not filled until you select Apply; manual entry is also available.");
-    const countrySel = el("select", {id:countryId,"aria-label":"GDP country"});
-    const yearSel = el("select", {id:yearId,"aria-label":"GDP reference year"});
-    const preview=el("div",{class:"gdp-preview",role:"status","aria-live":"polite"},"Select a country and year to retrieve nominal GDP.");
-    const note=el("div",{class:"gdp-source"},
-      "Source: World Bank WDI · NY.GDP.MKTP.CN · ",
-      el("a",{href:"https://data.worldbank.org/indicator/NY.GDP.MKTP.CN",target:"_blank",rel:"noopener noreferrer"},"GDP (current LCU)"));
-    const confirmLabel=el("label",{class:"gdp-confirm"},
-      el("input",{type:"checkbox"}),
-      el("span",{},"I confirm that the selected country's GDP is in the same currency as my financial statements."));
-    confirmLabel.hidden=true;
-    const confirm=confirmLabel.querySelector("input");
-    const apply=el("button",{type:"button",class:"btn",disabled:true},"Apply GDP to model");
-    const unitLabel=el("label",{for:unitId,class:"unit-label"},"GDP input / displayed units");
-    const manual=el("div",{class:"gdp-manual"},unitLabel,unitSel,inp,hint);
-    const countryWrap=el("label",{},"Country",countrySel),yearWrap=el("label",{},"Year",yearSel);
-    const lookup=el("div",{class:"gdp-lookup"},
-      el("div",{class:"gdp-lookup-label"},"Look up nominal GDP · World Bank"),
-      el("div",{class:"gdp-lookup-grid"},countryWrap,yearWrap),preview,confirmLabel,apply,note);
-    container.append(label,lookup,manual);
-    let fetched=null, fetchId=0, countries=GDP_FALLBACK_COUNTRIES;
-    function showInput(){inp.value = S.gdp ? String(Number((S.gdp*SC/gdpUnitSize(unitSel.value)).toPrecision(12))) : "";}
-    function showHint(){
-      hint.textContent=S.gdp ? `Applied: ${gdpNumber(S.gdp)} in financial-statement units (${CUR || "LCU"}) · ${gdpNumber(S.gdp*SC)} full units`:
-        `Enter nominal GDP in the selected units. The model uses ${((S.rows.find(r=>r.Units)||{}).Units||"full units")} (${CUR||"LCU"}).`;
+    const valId = nid("gdp"), countryId = nid("gdp-country"), yearId = nid("gdp-year"), unitId = nid("gdp-units");
+    const stUnits = (S.rows.find((r) => r.Units) || {}).Units;
+    const anaYear = Number((S.tab === "efc" ? S.efc?.year : S.sh?.year) || last(S.years));
+    const box = el("div", { class: "fld gdp-control" });
+    const label = el("span", { class: "lbl" }, `Country GDP${CUR ? " (" + CUR + ")" : ""}`,
+      info("Nominal GDP, to show expected fiscal cost as a share of the economy. Pick a country and a year and the figure is filled in (IMF World Economic Outlook, else World Bank). Choose the series in the statements' currency: Local currency (GDP, current LCU) or US dollars (GDP, current US$). The units list only changes how the number is shown and typed. You can also type a value."));
+    if (!S.gdpSeries) S.gdpSeries = stmtCurrency() === "USD" ? "CD" : "CN";
+    const seriesSeg = seg([["CN", "Local currency"], ["CD", "US dollars"]], S.gdpSeries, (v) => { S.gdpSeries = v; renderSource(); lookup(); }, "GDP series");
+    seriesSeg.classList.add("gdp-series");
+    const countrySel = el("select", { id: countryId }, el("option", { value: "" }, "Select a country…"),
+      ...GDP_COUNTRIES.slice().sort((a, b) => a[1].localeCompare(b[1])).map(([c, n]) => el("option", { value: c }, n)));
+    const yearSel = el("select", { id: yearId });
+    const topYear = Math.max(new Date().getFullYear() - 1, last(S.years) || 0);
+    for (let yr = topYear; yr >= 1960; yr--) yearSel.appendChild(el("option", { value: String(yr) }, String(yr)));
+    const unitSel = el("select", { id: unitId, "aria-label": "GDP units" },
+      [["billion", "Billions"], ["million", "Millions"], ["thousand", "Thousands"], ["units", "Full units"],
+       ["statements", `As in the statements (${stUnits || "full units"})`]].map(([value, t]) => el("option", { value }, t)));
+    unitSel.value = S.gdpInputUnit || "billion";
+    const valInp = el("input", { type: "text", inputmode: "decimal", id: valId, autocomplete: "off", placeholder: "Filled in automatically" });
+    const status = el("div", { class: "gdp-status", role: "status", "aria-live": "polite" });
+    const anyway = el("label", { class: "gdp-confirm" }, el("input", { type: "checkbox" }), el("span", {}, "Use it anyway — I know the currencies differ"));
+    const anywayBox = anyway.querySelector("input");
+    const source = el("div", { class: "gdp-source" });
+    box.append(label,
+      el("div", { class: "gdp-step" }, el("span", { class: "gdp-sub" }, "GDP series"), seriesSeg),
+      el("div", { class: "gdp-lookup-grid" }, el("label", { for: countryId }, "Country", countrySel), el("label", { for: yearId }, "Year", yearSel)),
+      el("div", { class: "gdp-step" }, el("label", { for: valId, class: "gdp-sub" }, "GDP"), el("div", { class: "gdp-value" }, valInp, unitSel)),
+      status, anyway, source);
+
+    let pending = null, fetchId = 0; // pending: a looked-up GDP held back because its currency differs from the statements
+    const fromData = !S.gdpCountry && dataCountry();
+    countrySel.value = S.gdpCountry || fromData || "";
+    if (fromData) S.gdpCountry = fromData;
+    yearSel.value = String(S.gdpYear || anaYear);
+    if (!yearSel.value) yearSel.selectedIndex = 0;
+    const countryName = (c) => (GDP_COUNTRIES.find((x) => x[0] === c) || [c, c])[1];
+    const countryCur = (c) => (GDP_COUNTRIES.find((x) => x[0] === c) || [])[2] || null;
+
+    function showValue() {
+      const raw = S.gdp ? S.gdp * SC : pending ? pending.value : null;
+      valInp.value = raw ? gdpNumber(raw / gdpUnitSize(unitSel.value)) : "";
+      valInp.classList.toggle("held", !!pending && !S.gdp);
     }
-    showInput();showHint();
-    const currentYear=new Date().getFullYear();
-    const defaultYr=String(S.gdpYear || (S.tab==="efc" ? S.efc?.year : S.sh?.year) || last(S.years) || currentYear-1);
-    for(let yr=currentYear;yr>=1960;yr--)yearSel.appendChild(el("option",{value:String(yr)},String(yr)));
-    yearSel.value=defaultYr;
-    const fillCountries=()=>{
-      const prev=countrySel.value || S.gdpCountry || "SEN";
-      countrySel.replaceChildren(...countries.map(([code,name])=>el("option",{value:code},name)));
-      countrySel.value=countries.some(c=>c[0]===prev)?prev:"SEN";
-      if(!countrySel.value)countrySel.selectedIndex=0;
-    };
-    fillCountries();
-    function validate(){
-      const c=GDP_FALLBACK_COUNTRIES.find(c=>c[0]===countrySel.value);
-      const selected=countries.find(c=>c[0]===countrySel.value)||c;
-      const currency=selected?.[2]||"";
-      const status=gdpCurrencyStatus(currency);
-      const sameYear=Number(yearSel.value)===Number((S.tab==="efc"?S.efc?.year:S.sh?.year)||yearSel.value);
-      confirmLabel.hidden=status==="match";
-      apply.disabled=!fetched || !Number.isFinite(fetched.value) || fetched.value<=0 || status==="mismatch" ||
-        (status==="unknown" && !confirm.checked) || !sameYear;
-      if(status==="mismatch")return `Currency mismatch: GDP is ${currency||"country LCU"}, but statements are ${CUR}. No automatic FX conversion is performed.`;
-      if(!sameYear)return `Reference year differs from the selected ${S.tab==="efc"?"EFC":"Shock Scenario"} base year; match the years before applying.`;
-      if(status==="unknown")return `Currency is not verified against statements (${CUR||"unknown"}). Confirm the match before applying.`;
-      return `Currency checked: ${currency||"country LCU"} aligns with statements (${CUR}).`;
+    function renderSource() {
+      const s = GDP_SERIES[S.gdpSeries], weo = S.gdpSrc ? S.gdpSrc.kind === "weo" : gdpExact(S.gdpSeries, countrySel.value, yearSel.value);
+      if (weo) { source.replaceChildren("Source: ", el("a", { href: "https://www.imf.org/en/Publications/WEO", target: "_blank", rel: "noopener noreferrer" }, gdpSourceName({ kind: "weo" })), " · " + (S.gdpSeries === "CD" ? "NGDPD" : "NGDP")); return; }
+      source.replaceChildren("Source: World Bank WDI · ", el("a", { href: "https://data.worldbank.org/indicator/" + s.code, target: "_blank", rel: "noopener noreferrer" }, s.name), " · " + s.code);
     }
-    function renderPreview(){
-      if(!fetched)return;
-      const unit=unitOptions.find(([k])=>k===unitSel.value)?.[1] || "LCU";
-      const countryName=countries.find(c=>c[0]===countrySel.value)?.[1]||countrySel.value;
-      const n=fetched.value/gdpUnitSize(unitSel.value);
-      const status=validate();
-      preview.replaceChildren(el("b",{},`${countryName}, ${yearSel.value}: ${gdpNumber(n)}`),
-        el("span",{},` (${unit}) · ${gdpNumber(fetched.value)} full local currency units.`),
-        el("div",{style:"margin-top:3px"},status));
-    }
-    async function lookupGDP(){
-      fetched=null;confirm.checked=false;confirmLabel.hidden=true;apply.disabled=true;
-      const req=++fetchId,country=countrySel.value,year=yearSel.value;
-      if(!country || !year)return;
-      preview.textContent=`Looking up ${country} GDP for ${year}…`;
-      // World Bank Indicators API: country / year scoped, with no gap filling or imputed numbers.
-      const url=`https://api.worldbank.org/v2/country/${encodeURIComponent(country)}/indicator/NY.GDP.MKTP.CN?date=${encodeURIComponent(year)}&format=json&source=2`;
-      try{
-        const response=await fetch(url,{headers:{Accept:"application/json"}});
-        if(!response.ok)throw Error("World Bank API status "+response.status);
-        const data=await response.json();
-        if(req!==fetchId || !container.isConnected)return;
-        const value=Array.isArray(data)&&Array.isArray(data[1]) ? data[1].find(r=>r && r.date===year && Number.isFinite(r.value)) : null;
-        if(!value){preview.textContent=`World Bank has no reported GDP (current LCU) for ${country}, ${year}. Choose another year or enter GDP manually.`;return;}
-        fetched={value:Number(value.value),url,country,year};
-        S.gdpResult={value:fetched.value,source:"World Bank · NY.GDP.MKTP.CN",country,year};
-        renderPreview();
-      }catch(err){
-        if(req!==fetchId || !container.isConnected)return;
-        preview.textContent="Automatic GDP lookup is unavailable (network or API). You can still enter a verified value manually.";
+    function renderStatus(msg) {
+      const src = S.gdpSrc, cls = (k) => status.className = "gdp-status " + k;
+      anyway.hidden = !(pending || (src && src.forced));
+      anywayBox.checked = !!(src && src.forced);
+      if (msg) { cls(msg[0]); put(status, ...msg.slice(1)); return; }
+      if (pending) {
+        cls("warn");
+        put(status, el("b", {}, "Not used yet. "), `${countryName(pending.country)} ${pending.year} GDP is in ${gdpCurName(pending.cur)}, the statements are in ${CUR}. ` +
+          (pending.series === "CD" ? "Switch the series to Local currency, type" : "Type") + ` a GDP in ${CUR}, or tick below.`);
+        return;
       }
+      if (src && (src.kind === "wb" || src.kind === "weo")) {
+        const stat = gdpCurrencyStatus(src.cur), yearOff = anaYear && Number(src.year) !== anaYear;
+        cls(src.forced || yearOff ? "warn" : "ok");
+        const useYear = yearOff ? el("button", { type: "button", class: "linkbtn", onclick: () => { yearSel.value = String(anaYear); S.gdpYear = yearSel.value; lookup(); } }, `Use ${anaYear}`) : null;
+        put(status, el("b", {}, "✓ Filled in automatically: "), `${countryName(src.country)}, ${src.year} · ${gdpBig(src.value)} ${src.cur} (${gdpSourceName(src)}). `,
+          src.forced ? `Different currency from the statements (${CUR}); results mix currencies.` : stat === "match" ? `Same currency as the statements (${CUR}).` : `The statements don't say their currency; check it is ${gdpCurName(src.cur)}.`,
+          yearOff ? el("span", { class: "gdp-yr" }, ` GDP year ${src.year}, analysis year ${anaYear}. `, useYear) : null);
+        return;
+      }
+      if (src && src.kind === "manual" && S.gdp) {
+        cls("ok"); put(status, el("b", {}, "✓ Entered by hand: "), `${gdpBig(S.gdp * SC)}${CUR ? " " + CUR : ""}.`);
+        return;
+      }
+      cls("idle"); put(status, "Pick a country and a year: GDP is looked up and filled in automatically. Or type a value.");
     }
-    countrySel.addEventListener("change",()=>{S.gdpCountry=countrySel.value;lookupGDP();});
-    yearSel.addEventListener("change",()=>{S.gdpYear=yearSel.value;lookupGDP();});
-    confirm.addEventListener("change",renderPreview);
-    apply.addEventListener("click",()=>{
-      if(apply.disabled || !fetched || fetched.country!==countrySel.value || fetched.year!==yearSel.value)return;
-      // The manual input's units determine the display; S.gdp always uses statement scale.
-      S.gdp=fetched.value/SC;
-      showInput();showHint();
-      onChange();
+    function apply(res) {
+      S.gdp = res.value / SC; S.gdpSrc = res; pending = null;
+      S.gdpCountry = res.country; S.gdpYear = res.year; S.gdpSeries = res.series; // one GDP for every tab
+      renderSource(); showValue(); renderStatus(); onChange();
+    }
+    const lookedKind = (k) => k === "wb" || k === "weo";
+    function clearLooked() {
+      if (S.gdpSrc && lookedKind(S.gdpSrc.kind)) { S.gdp = null; S.gdpSrc = null; onChange(); }
+    }
+    async function lookup() {
+      const country = countrySel.value, year = yearSel.value, series = S.gdpSeries, req = ++fetchId;
+      pending = null;
+      renderSource();
+      if (!country || !year) { showValue(); renderStatus(); return; }
+      const key = gdpKey(series, country, year);
+      if (S.gdpSrc && lookedKind(S.gdpSrc.kind) && gdpKey(S.gdpSrc.series, S.gdpSrc.country, S.gdpSrc.year) === key) { showValue(); renderStatus(); return; }
+      let value = gdpExact(series, country, year) ? gdpTable(series, country, year).value : GDP_CACHE.get(key); // the saved table needs no wait
+      if (value === undefined) {
+        renderStatus(["busy", `Looking up ${countryName(country)} GDP for ${year}…`]);
+        try {
+          value = await gdpFetch(series, country, year);
+        } catch (err) {
+          if (req !== fetchId || !box.isConnected) return;
+          clearLooked(); showValue();
+          renderStatus(["warn", "The World Bank lookup is unavailable (no internet, or the API is down). Type a GDP value instead."]);
+          return;
+        }
+      }
+      if (req !== fetchId || !box.isConnected) return;
+      if (!(value > 0)) {
+        clearLooked(); showValue();
+        renderStatus(["warn", `The World Bank has no ${GDP_SERIES[series].name} for ${countryName(country)} in ${year}. Choose another year, or type a value.`]);
+        return;
+      }
+      const res = { kind: gdpExact(series, country, year) ? "weo" : "wb", series, country, year, value, cur: series === "CD" ? "USD" : countryCur(country) };
+      if (gdpCurrencyStatus(res.cur) === "mismatch") { pending = res; clearLooked(); showValue(); renderStatus(); return; }
+      apply(res);
+    }
+    countrySel.addEventListener("change", () => { S.gdpCountry = countrySel.value; lookup(); });
+    yearSel.addEventListener("change", () => { S.gdpYear = yearSel.value; lookup(); });
+    unitSel.addEventListener("change", () => { S.gdpInputUnit = unitSel.value; showValue(); });
+    anywayBox.addEventListener("change", () => {
+      if (anywayBox.checked && pending) apply(Object.assign({}, pending, { forced: true }));
+      else if (!anywayBox.checked && S.gdpSrc && S.gdpSrc.forced) { pending = Object.assign({}, S.gdpSrc, { forced: false }); S.gdp = null; S.gdpSrc = null; showValue(); renderStatus(); onChange(); }
     });
-    unitSel.addEventListener("change",()=>{
-      S.gdpInputUnit=unitSel.value;
-      showInput();showHint();renderPreview();
-    });
-    const manualChange=()=>{
-      const value=Number(inp.value);
-      S.gdp=inp.value.trim()&&Number.isFinite(value)&&value>0 ? value*gdpUnitSize(unitSel.value)/SC : null;
-      S.gdpResult=null;
-      showHint();
-      onChange();
+    const typed = (final) => {
+      const t = valInp.value.trim(), v = E.parseNumber(t);
+      if (!t) { pending = null; S.gdp = null; S.gdpSrc = null; renderStatus(); onChange(); return; }
+      if (!(Number.isFinite(v) && v > 0)) { renderStatus(["warn", "Type GDP as a positive number, for example 19,506 with Billions selected."]); return; }
+      pending = null; S.gdp = (v * gdpUnitSize(unitSel.value)) / SC; S.gdpSrc = { kind: "manual" };
+      if (final) showValue();
+      renderStatus(); onChange();
     };
-    inp.addEventListener("change",manualChange);
-    inp.addEventListener("input",()=>{clearTimeout(inp._t);inp._t=setTimeout(manualChange,450);});
-    // Populate all supported World Bank countries; preloaded fallback works offline.
-    (async()=>{
-      try{
-        const res=await fetch("https://api.worldbank.org/v2/country?format=json&per_page=400");
-        if(!res.ok)throw Error("Country directory unavailable");
-        const j=await res.json();
-        if(!container.isConnected || !Array.isArray(j)||!Array.isArray(j[1]))return;
-        const loaded=j[1].filter(c=>c?.region?.value!=="Aggregates" && /^[A-Z]{3}$/.test(c.id||""))
-          .map(c=>[c.id,c.name,c.currencyUnit||""]).sort((a,b)=>a[1].localeCompare(b[1]));
-        if(loaded.length<80)return;
-        countries=loaded;fillCountries();
-        // Country metadata provides the precise WB local currency label.
-        if(fetched)renderPreview();
-      }catch(err){} // compact fallback selector remains available.
-    })();
-    lookupGDP();
-    return container;
+    valInp.addEventListener("change", () => { clearTimeout(valInp._t); typed(true); });
+    valInp.addEventListener("input", () => { clearTimeout(valInp._t); valInp._t = setTimeout(() => typed(false), 600); });
+    // another tab may have changed GDP since this field was built: showTab calls this to bring it up to date
+    box._sync = () => {
+      countrySel.value = S.gdpCountry || ""; yearSel.value = String(S.gdpYear || anaYear); unitSel.value = S.gdpInputUnit || "billion";
+      seriesSeg.querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-pressed", String(["CN", "CD"][i] === S.gdpSeries)));
+      renderSource();
+      if (S.gdpSrc && S.gdpSrc.kind === "manual") { pending = null; showValue(); renderStatus(); }
+      else lookup(); // from the cache: shows the applied GDP, or holds back one in another currency
+    };
+    renderSource();
+    // the country and year already chosen (or the data's own Country column) fill GDP in straight away
+    if (S.gdpSrc && S.gdpSrc.kind === "manual") { showValue(); renderStatus(); }
+    else lookup();
+    return box;
   }
   pages.efc = {
     build(root) {
@@ -1480,10 +1816,12 @@
       ref.root.querySelectorAll("td.name").forEach((t) => (t.style.whiteSpace = "normal"));
       H.table = card("EFC results", null, null);
       root.replaceChildren(
-        pageHead("FISCAL EXPOSURE", "Expected Fiscal Cost", "EFC = PD × EAD × LGD — PD from each SOE's own Z-EM-derived rating (20-band cohort table), EAD a share of total liabilities or the reported guaranteed debt, LGD set by you. A triage-level estimate, not a budget forecast."),
+        pageHead("FISCAL EXPOSURE", "Expected Fiscal Cost", "EFC = PD × EAD × LGD — PD from each SOE's own Z-EM-derived rating (20-band cohort table), EAD a share of total liabilities or the reported guaranteed debt, LGD set by you. A triage-level estimate, not a budget forecast. This is where SOEs are added up: from each SOE's actual latest accounts, not under a shock."),
         H.strip,
-        el("div", { class: "grid" }, el("div", { class: "s4 sticky-panel" }, settings.root), el("div", { class: "s8 stack" }, H.bar.root)),
-        el("div", { class: "grid", style: "margin-top:16px" }, el("div", { class: "s7" }, H.sens.root), el("div", { class: "s5" }, ref.root), el("div", { class: "s12" }, H.table.root)),
+        // settings on the left; on the right the two bar charts side by side, the LGD calibration under them; results full width below
+        el("div", { class: "grid" }, el("div", { class: "s4 sticky-panel" }, settings.root),
+          el("div", { class: "s8 stack" }, el("div", { class: "grid efc-pair" }, el("div", { class: "s6" }, H.bar.root), el("div", { class: "s6" }, H.sens.root)), ref.root)),
+        el("div", { class: "grid", style: "margin-top:16px" }, el("div", { class: "s12" }, H.table.root)),
         el("div", { class: "foot" }, el("div", {}, el("b", {}, "Triage-level estimate. "), "PD is each SOE's own one-year PD from the rating cohort table — a placeholder pending probit-estimated probabilities. EAD is a proxy (a share of total liabilities) unless the data report government-guaranteed debt and that basis is selected; the table's EAD column says which each SOE used.")));
     },
     render() {
@@ -1564,49 +1902,163 @@
   const WF_COLS = [["statutory", "Arrears to Statutory and Operator", "Taxes, operator"], ["ipp", "Arrears to IPPs", "IPPs"], ["fuel", "Arrears to Fuel Suppliers", "Fuel"], ["debt", "Missed Debt Service", "Debt service"],
     ["om_floor", "Arrears on O&M Floor", "O&M floor"], ["ops", "Arrears on Own Operations", "Own operations"], ["junior", "Arrears to Junior Creditors", "Junior creditors"]];
   const CSV_V2 = ["Arrears to Statutory and Operator", "Arrears on O&M Floor", "Arrears to Junior Creditors", "Debt Default", "State Shortfall Payment", "Cumulative State Shortfall Payment",
-    "Late-payment Interest", "Waterfall Routed Share", "Tariff Gap Compensation Change", "Customer Arrears Change", "Customer Arrears"];
-  const SLIDERS = {
+    "Late-payment Interest", "Waterfall Routed Share", "Tariff Gap Compensation Change", "Customer Arrears Change", "Customer Arrears",
+    "Customer Arrears Provision", "Customer Arrears Allowance"];
+  /* Meeting 2026-10-26: the user first sees PD × EAD × LGD, then picks No shock / Standard stress / Custom shock; a
+     custom shock is chosen from a drop-down and only that shock's controls show — its SIZE first, then the
+     STRUCTURAL factors that decide how exposed the SOE is. The horizon applies to every shock, so it has its own
+     block; analyst settings sit in folds. Texts for each shock type live in config.SHOCK_TYPES. */
+  const SHOCK_T = Object.fromEntries((CFG.SHOCK_TYPES || []).map((t) => [t.id, t]));
+  const SHOCK_ORDER = (CFG.SHOCK_TYPES || []).map((t) => t.id);
+  const bpsF = (v) => (v > 0 ? "+" : "") + fmt(v, 0) + " bps";
+  const rateF = (v) => fmt(v * 100, 1) + "%";
+  const SIZE = {
+    fuel: [["fuel_shock_pct", "Fuel price change", -0.5, 1, 0.01, pctSig, CFG.GLOSSARY["Fuel shock"] + " Negative means fuel gets cheaper. Ignored while a fuel price path is set (More fuel options)."]],
+    fx: [["fx_shock_pct", "Fall in the local currency", -0.3, 1, 0.01, pctSig, CFG.GLOSSARY["FX shock"] + " Negative means the local currency strengthens."]],
+    rates: [["rate_shock_bps", "Rise in interest rates (floating-rate debt)", -500, 1000, 25, bpsF, CFG.GLOSSARY["Interest rate shock"] + " Negative means rates fall."],
+      ["refinancing_spread_bps", "Extra cost of refinancing debt coming due", -300, 1000, 25, bpsF, "Extra spread paid when debt that falls due soon is rolled over in stressed conditions: rollover risk, distinct from floating-rate repricing."]],
+    revenue: [], // one % slider, built in sizeFields (stored as standard deviations of the SOE's own revenue growth)
+    arrears: [["arrears_pct_of_revenue", "Government arrears written off (% of revenue a year)", 0, 0.5, 0.01, pct0, CFG.GLOSSARY["Government arrears"] + " Here: the amount written off in each shock year. It cannot exceed the SOE's receivables and other non-cash current assets."]],
+  };
+  const STRUCT = {
     fuel: [
-      ["fuel_cost_share", "Fuel cost share of OpEx", 0, 1, 0.01, pct0, "What share of this SOE's operating costs is spent on fuel. Higher share = more exposed to a fuel price shock."],
-      ["fuel_shock_pct", "Fuel price shock", -0.5, 1, 0.01, pctSig, CFG.GLOSSARY["Fuel shock"] + " Negative means fuel gets cheaper. 0 = no shock. Ignored while a fuel price path is set below."],
-      ["fuel_oil_linkage", "Oil linkage of the fuel bill", 0, 1, 0.05, (v) => fmt(v, 2), "Share of the fuel bill whose price moves with the oil shock. 1 = all of it; below 1 when part of the fuel (e.g. coal) does not follow oil. For SENELEC 0.9 (coal is 35.7 of 494.9 bn of fuel purchases in 2022)."],
-      ["tariff_increase_pct", "End-user tariff increase (policy)", 0, 0.3, 0.01, pctSig, "Option A = 0% (tariff freeze). Option B = +10% to +15%. Revenue rises by this share during the shock years; the rest of the fuel-cost change is then split below."],
-      ["tariff_passthrough", "Tariff pass-through rate (Case B)", 0, 1, 0.05, pct0, CFG.GLOSSARY["Tariff pass-through"] + " Case B: customers pay this share of the fuel-cost change through tariffs."],
-      ["fuel_subsidy_share", "State compensation share (Case C)", 0, 1, 0.05, pct0, "Case C: the government compensates this share of the fuel-cost change left after any tariff increase (for SENELEC, the gap between the regulator's allowed revenue (RMA) and tariff revenue; 100% = the State covers the whole gap). It is recognised in the SOE's accounts; how much arrives as cash is set on the Cash & financing tab. The SOE absorbs whatever customers and the government do not (Case A)."],
-    ],
-    cash: [
-      ["comp_paid_share", "State compensation paid in the same year", 0, 1, 0.05, pct0, "Share of this year's recognised compensation that arrives as cash in the same year. The rest becomes a receivable on the State. A payment delay of about 300 days is roughly 18% (1 − 300/365). 100% = original model."],
-      ["comp_backlog_collected", "Unpaid compensation collected the next year", 0, 1, 0.05, pct0, "Share of the receivable at the start of a year that the Treasury pays during that year. 100% = every claim is settled within a year."],
-      ["comp_provision_share", "Unpaid compensation treated as a loss", 0, 1, 0.05, pct0, "0% = keep the unpaid amount as a receivable (net income looks stable, cash does not). 100% = write it off as a loss, the simpler proxy discussed in the review."],
-      ["cash_gap_short_term_share", "Cash gap funded short-term", 0, 1, 0.05, pct0, "Share of the cash shortfall funded by overdrafts, short-term loans or unpaid supplier bills, all current liabilities. The rest becomes long-term debt. 0% = original model (current liabilities held flat)."],
-      ["cash_gap_payables_share", "… of which unpaid supplier bills", 0, 1, 0.05, pct0, "Part of the short-term funding that comes from paying fuel suppliers and IPPs late instead of borrowing from banks. Carries no interest here."],
-      ["new_debt_interest_rate", "Interest rate on new borrowing", 0, 0.2, 0.005, (v) => fmt(v * 100, 1) + "%", "Annual rate on the new bank and long-term debt that funds the cash gap; this year's new draw pays half a year. 0% = original model."],
-      ["cash_buffer_share", "Cash drawn before borrowing", 0, 1, 0.05, pct0, "Share of each year's cash shortfall paid out of the SOE's own cash (the 'Cash and Equivalents' column) before it borrows, as the IMF SOE stress-test tool does. Inert when the file reports no cash. 0% = original model (everything borrowed)."],
-      ["cash_floor_opex_share", "Cash floor kept (share of OpEx)", 0, 0.3, 0.01, pct0, "Minimum cash the SOE keeps for operations, as a share of operating expense; only cash above it is drawn. 0% = the whole balance can be used."],
-      ["vat_trapped_share", "Input VAT on extra fuel not recovered", 0, 1, 0.05, pct0, `Share of the input VAT on the extra fuel bill (rate ${pct0(CFG.DEFAULT_CASH_SETTINGS.vat_rate)}, set in config.py) that cannot be offset or refunded, e.g. because many sales are VAT-exempt. A cash outflow and an illiquid current asset.`],
+      ["fuel_cost_share", "Fuel cost share of operating costs", 0, 1, 0.01, pct0, "What share of this SOE's operating costs is spent on fuel. Higher share = more exposed to a fuel price shock."],
+      ["fuel_oil_linkage", "Share of the fuel bill that follows the oil price", 0, 1, 0.05, (v) => fmt(v, 2), "1 = all of it; below 1 when part of the fuel (e.g. coal) does not follow oil. For SENELEC 0.9 (coal is 35.7 of 494.9 bn of fuel purchases in 2022)."],
+      ["tariff_passthrough", "Passed on to customers through tariffs", 0, 1, 0.05, pct0, CFG.GLOSSARY["Tariff pass-through"] + " Case B: customers pay this share of the fuel-cost change."],
+      ["fuel_subsidy_share", "Compensated by the State", 0, 1, 0.05, pct0, "Case C: the government compensates this share of the fuel-cost change left after any tariff increase (for SENELEC, the gap between the regulator's allowed revenue (RMA) and tariff revenue). The SOE absorbs what customers and the State do not (Case A). When the compensation is actually paid: More fuel options."],
     ],
     fx: [
-      ["fx_shock_pct", "FX shock", -0.3, 1, 0.01, pctSig, CFG.GLOSSARY["FX shock"] + " Negative means the local currency strengthens. 0 = no shock."],
-      ["fx_cost_share", "FX share of operating costs", 0, 1, 0.05, pct0, "What share of this SOE's costs are paid in a foreign currency (e.g. imported fuel or equipment)."],
-      ["fx_revenue_share", "FX share of revenue", 0, 1, 0.05, pct0, "What share of revenue is earned in a foreign currency. If lower than the FX cost share, a weaker local currency hurts profit."],
-      ["fx_debt_share", "FX share of total liabilities", 0, 1, 0.05, pct0, "What share of debt is denominated in a foreign currency. A weaker local currency revalues it upward."],
+      ["fx_debt_share", "Share of debt in foreign currency", 0, 1, 0.05, pct0, "How the SOE is financed, e.g. 60% in foreign currency and 40% in local currency. A weaker local currency revalues the foreign part upward."],
+      ["fx_cost_share", "Share of costs paid in foreign currency", 0, 1, 0.05, pct0, "Imported fuel, equipment or services paid in a foreign currency."],
+      ["fx_revenue_share", "Share of revenue earned in foreign currency", 0, 1, 0.05, pct0, "If lower than the cost share, a weaker local currency hurts profit."],
     ],
     rates: [
-      ["floating_debt_share", "Floating-rate share of debt", 0, 1, 0.05, pct0, "What share of debt has an interest rate that moves with market rates."],
-      ["rate_shock_bps", "Interest rate shock", -500, 1000, 25, (v) => (v > 0 ? "+" : "") + fmt(v, 0) + " bps", CFG.GLOSSARY["Interest rate shock"] + " Negative means rates fall. 0 = no shock."],
-      ["revenue_shock_std_devs", "Revenue shock", -3, 3, 0.25, (v) => (v > 0 ? "+" : "") + fmt(v, 2) + " s.d.", "0 = no shock. The standard DSA/DSF stress-test convention is −1 standard deviation of the SOE's own revenue growth."],
-      ["revenue_elasticity", "EBIT elasticity to revenue shock", 0, 2, 0.1, (v) => fmt(v, 1), "How much EBIT moves for a given revenue change. 1.0 means one-for-one."],
-      ["near_term_maturity_share", "Near-term maturity share of debt", 0, 1, 0.05, pct0, "What share of total liabilities is coming due soon and needs refinancing."],
-      ["refinancing_spread_bps", "Refinancing stress spread", -300, 1000, 25, (v) => (v > 0 ? "+" : "") + fmt(v, 0) + " bps", "0 = no shock. Extra cost of rolling over near-term debt in stressed conditions — rollover risk, distinct from floating-rate repricing."],
+      ["floating_debt_share", "Share of debt at floating rates", 0, 1, 0.05, pct0, "Debt whose interest rate moves with market rates."],
+      ["near_term_maturity_share", "Share of debt coming due soon", 0, 1, 0.05, pct0, "Debt that has to be refinanced within the year (short-term loans, overdrafts, maturing bonds)."],
+      ["new_debt_interest_rate", "Interest rate on new borrowing", 0, 0.2, 0.005, rateF, "Annual rate on the new debt that funds a cash gap; this year's new draw pays half a year. 0% = original model."],
+      ["cash_gap_short_term_share", "Cash gaps funded short-term", 0, 1, 0.05, pct0, "Share of each cash shortfall funded by overdrafts, short-term loans or unpaid supplier bills (current liabilities). The rest becomes long-term debt. 0% = original model (current liabilities held flat)."],
     ],
-    base: [],
-    arrears: [
-      ["arrears_pct_of_revenue", "Government arrears (% of revenue a year)", -1.3, 1.3, 0.01, pctSig, CFG.GLOSSARY["Government arrears"] + " Negative means the government clears existing arrears. 0 = no shock."],
-    ],
+    revenue: [["revenue_elasticity", "Share of lost revenue that reaches operating profit", 0, 2, 0.1, (v) => fmt(v, 1), "1.0 = every unit of lost revenue is lost profit (costs do not adjust). Below 1 when some costs fall with sales."]],
+    arrears: [],
   };
+  const FUEL_MORE = [
+    ["tariff_increase_pct", "End-user tariff increase (policy)", 0, 0.3, 0.01, pctSig, "Option A = 0% (tariff freeze). Option B = +10% to +15%. Revenue rises by this share during the shock years; the rest of the fuel-cost change is then split between customers, the State and the SOE."],
+    ["comp_paid_share", "State compensation paid in the same year", 0, 1, 0.05, pct0, "Share of this year's recognised compensation that arrives as cash in the same year. The rest becomes a receivable on the State. A payment delay of about 300 days is roughly 18% (1 − 300/365). 100% = original model."],
+    ["comp_backlog_collected", "Unpaid compensation collected the next year", 0, 1, 0.05, pct0, "Share of the receivable at the start of a year that the Treasury pays during that year. 100% = every claim is settled within a year."],
+    ["comp_provision_share", "Unpaid compensation treated as a loss", 0, 1, 0.05, pct0, "0% = keep the unpaid amount as a receivable (net income looks stable, cash does not). 100% = write it off as a loss."],
+    ["vat_trapped_share", "Input VAT on extra fuel not recovered", 0, 1, 0.05, pct0, `Share of the input VAT on the extra fuel bill (rate ${pct0(CFG.DEFAULT_CASH_SETTINGS.vat_rate)}, set in config.py) that cannot be offset or refunded, e.g. because many sales are VAT-exempt.`],
+  ];
+  const CASH_FIN = [
+    ["cash_buffer_share", "Cash drawn before borrowing", 0, 1, 0.05, pct0, "Share of each year's cash shortfall paid out of the SOE's own cash (the 'Cash and Equivalents' column) before it borrows, as the IMF SOE stress-test tool does. Inert when the file reports no cash."],
+    ["cash_floor_opex_share", "Cash floor kept (share of operating costs)", 0, 0.3, 0.01, pct0, "Minimum cash the SOE keeps for operations; only cash above it is drawn. 0% = the whole balance can be used."],
+    ["cash_gap_payables_share", "… of the short-term part, unpaid supplier bills", 0, 1, 0.05, pct0, "Part of the short-term funding (Interest rates shock: 'Cash gaps funded short-term') that comes from paying fuel suppliers and IPPs late instead of borrowing from banks. Carries no interest here."],
+  ];
+  const VIEW_NOTE = {
+    single: "One SOE, one set of shock sizes, compared with the same SOE's no-shock path.",
+    mc: "Many possible shock sizes around the ones you set, to see the range of expected fiscal cost (Monte Carlo).",
+    macro: "One broad shock hits every SOE at once. The result is a ranking of the SOEs that would add most to the fiscal cost, not a sum of simultaneous failures.",
+    backtest: "Start the model in a past year, let a shock hit, and compare the projected distress score with what actually happened (in-sample check).",
+  };
+  const HEALTH = { X1: "This year's bills", X2: "Savings", X3: "Operating profit", X4: "Equity cushion" };
+  const HEALTH_S = { X1: "Bills", X2: "Savings", X3: "Profit", X4: "Cushion" };
+  const WHY = { X1: "it is short of cash for this year's bills", X2: "past losses have eaten its savings", X3: "the business makes too little operating profit", X4: "its equity cushion is thin or negative" };
+  const STRONG = { X1: "enough cash for this year's bills", X2: "savings built up over the years", X3: "a profitable business", X4: "a thick equity cushion" };
+  /** plain reason for a zone: the one or two weakest weighted health checks */
+  function distressWhy(r) {
+    const c = ["X1", "X2", "X3", "X4"].map((k) => [k, r[k] * CFG.ZEM_COEFFICIENTS[k]]).filter(([, v]) => ok(v)).sort((a, b) => a[1] - b[1]);
+    if (!c.length) return "";
+    if (r.Zone === "Safe") return "strongest point: " + STRONG[c[c.length - 1][0]];
+    const weak = c.filter(([, v]) => v < 0).slice(0, 2).map(([k]) => WHY[k]);
+    return weak.length ? "mainly because " + weak.join(" and ") : "all four health checks are positive but small";
+  }
+  const zoneRank = (z) => ZORDER.indexOf(z); // 0 = Distress, 2 = Safe
+  /** collapsible block that remembers whether it was open across rebuilds */
+  function fold(store, key, summary, kids, onOpen) {
+    const d = el("details", { class: "fold", open: store[key] ? true : null }, el("summary", {}, summary), ...kids);
+    d.addEventListener("toggle", () => { store[key] = d.open; if (d.open && onOpen) onOpen(); });
+    return d;
+  }
+  /** opens How it works at the shock-transmission chapter, on the given shock */
+  function goHowShock(id) {
+    S.how = S.how || {};
+    if (id) S.how.shock = id;
+    S.built.how = false; // the chapter's step texts depend on the shock
+    goHow("hw-shocks");
+  }
+  /** seeded standard normal draws (mulberry32 + Box–Muller), for the macro shock */
+  function normals(seed) {
+    let a = seed >>> 0, spare = null;
+    const u = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    return () => {
+      if (spare !== null) { const s0 = spare; spare = null; return s0; }
+      let x = 0; while (x === 0) x = u();
+      const y = u(), m = Math.sqrt(-2 * Math.log(x));
+      spare = m * Math.sin(2 * Math.PI * y);
+      return m * Math.cos(2 * Math.PI * y);
+    };
+  }
+  /** waterfall (bridge) chart: a start bar, steps floating from the running total, an end bar.
+   *  steps [{label, sub, v}]; opt {upBad, fmt (totals), fmtD (steps), yFmt, h} */
+  function bridge(box, start, steps, end, opt = {}) {
+    const W = widthOf(box), Hh = opt.h || 250, L = opt.L || 58, R = 10, T = 24, B = 44;
+    const bars = [{ label: opt.startLabel, sub: opt.startSub, a: 0, b: start, kind: "tot", v: start }];
+    let run = start;
+    steps.forEach((s) => { const good = s.v === 0 ? null : (s.v > 0) !== !!opt.upBad; bars.push({ label: s.label, sub: s.sub, a: run, b: run + s.v, kind: good === null ? "zero" : good ? "good" : "bad", v: s.v }); run += s.v; });
+    bars.push({ label: opt.endLabel, sub: opt.endSub, a: 0, b: end, kind: "tot2", v: end });
+    const vals = bars.flatMap((x) => [x.a, x.b]).filter(ok);
+    const sc = nice(Math.min(0, ...vals), Math.max(0, ...vals), 4);
+    const y = lin(sc.lo, sc.hi, Hh - B, T);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${Hh}`, width: W, height: Hh, role: "img", "aria-label": opt.aria || "Waterfall chart" });
+    for (const t of sc.ticks) { svgEl("line", { x1: L, x2: W - R, y1: y(t), y2: y(t), class: t === 0 ? "zero-l" : "grid-l" }, svg); txt(svg, L - 6, y(t), opt.yFmt ? opt.yFmt(t, sc.step) : tickLab(t, sc.step), "t-muted num", "end", 10.5); }
+    const n = bars.length, band = (W - L - R) / n, bw = Math.min(54, band * 0.62), narrow = band < 74;
+    bars.forEach((x, i) => {
+      const x0 = L + band * i + (band - bw) / 2, top = y(Math.max(x.a, x.b)), bot = y(Math.min(x.a, x.b));
+      const g = svgEl("g", { class: "row" }, svg);
+      svgEl("rect", { x: x0, y: top, width: bw, height: Math.max(1.5, bot - top), rx: 2, class: "br-" + x.kind }, g);
+      if (i < n - 1) { const yy = y(x.kind.startsWith("tot") ? x.b : x.b); svgEl("line", { x1: x0 + bw, x2: x0 + band, y1: yy, y2: yy, class: "br-conn" }, svg); }
+      const lab = x.kind.startsWith("tot") ? opt.fmt(x.v) : x.v === 0 ? "0" : (opt.fmtD || opt.fmt)(x.v);
+      const tot = x.kind.startsWith("tot"), fs = narrow ? 10 : 11.5;
+      if (x.v >= 0 || (!tot && bot + 12 > Hh - B - 2)) txt(g, x0 + bw / 2, Math.max(T - 8, top - 9), lab, "t-ink num", "middle", fs, 700);
+      else if (tot && bot - top > 20) txt(g, x0 + bw / 2, top + 11, lab, "t-on num", "middle", fs, 700); // negative total: inside the bar, under zero
+      else txt(g, x0 + bw / 2, Math.min(Hh - B - 4, bot + 10), lab, "t-ink num", "middle", fs, 700);
+      const nL = Math.max(5, Math.floor(band / 5.6));
+      txt(g, x0 + bw / 2, Hh - B + 15, clip(x.label, nL), "t-head", "middle", narrow ? 10 : 11.5, 700);
+      if (x.sub && band >= 60) txt(g, x0 + bw / 2, Hh - B + 29, clip(x.sub, nL + 2), "t-muted", "middle", 10);
+      const hit = svgEl("rect", { x: L + band * i, y: T, width: band, height: Hh - B - T, class: "hit", tabindex: 0, "aria-label": `${x.label}: ${lab}` }, g);
+      bindTip(hit, x.label + (x.sub ? " · " + x.sub : ""), [[lab, x.kind.startsWith("tot") ? "" : x.kind === "bad" ? "worse" : x.kind === "good" ? "better" : "no change"]]);
+    });
+    box.replaceChildren(svg);
+  }
+  /** ranking chart: one row per SOE, median dot and a 5th–95th percentile whisker */
+  function rankChart(box, items, opt = {}) {
+    const W = widthOf(box), narrow = W < 520, L = narrow ? 110 : 190, R = narrow ? 64 : 96, T = 8, B = 28, rowH = 34;
+    const vals = items.flatMap((d) => [d.lo, d.hi, d.med]).filter(ok);
+    const sc = nice(Math.min(0, ...vals), Math.max(0, ...vals), Math.max(3, Math.min(6, Math.floor((W - L - R) / 80))));
+    const x = lin(sc.lo, sc.hi, L, W - R);
+    const Hh = T + items.length * rowH + B, pb = T + items.length * rowH;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${Hh}`, width: W, height: Hh });
+    for (const t of sc.ticks) { svgEl("line", { x1: x(t), x2: x(t), y1: T, y2: pb, class: t === 0 ? "zero-l" : "grid-l" }, svg); txt(svg, x(t), pb + 16, opt.tick ? opt.tick(t, sc.step) : tickLab(t, sc.step), "t-muted num", "middle", 11); }
+    items.forEach((d, i) => {
+      const cy = T + i * rowH + rowH / 2, g = svgEl("g", { class: "row" }, svg);
+      txt(g, 0, cy - 7, clip(`${i + 1}. ${d.label}`, narrow ? 14 : 26), "t-head", "start", 12.5, 700);
+      txt(g, 0, cy + 9, clip(d.sub, narrow ? 16 : 30), "t-muted", "start", 10.5);
+      if (ok(d.lo) && ok(d.hi)) svgEl("line", { x1: x(d.lo), x2: x(d.hi), y1: cy, y2: cy, class: "rk-whisk" }, g);
+      if (ok(d.med)) { svgEl("circle", { cx: x(d.med), cy, r: 6, class: i < 3 ? "rk-dot top" : "rk-dot" }, g); txt(g, Math.min(W - R + 6, x(Math.max(d.hi, d.med)) + 8), cy, d.lab, "t-ink num", "start", 11.5, 700); }
+      if (d.flag) txt(g, x(sc.lo) + 2, cy - 12, "⚠ check data", "t-crit", "start", 10, 700);
+      const hit = svgEl("rect", { x: 0, y: cy - rowH / 2, width: W, height: rowH, class: "hit", tabindex: 0, "aria-label": `${d.label} ${d.lab}` }, g);
+      bindTip(hit, d.label, d.tip || [[d.lab, ""]]);
+      if (d.onPick) { hit.style.cursor = "pointer"; hit.addEventListener("click", d.onPick); hit.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); d.onPick(); } }); }
+    });
+    box.replaceChildren(svg);
+  }
+  const step = (n, title, sub) => el("div", { class: "step-h" }, el("span", { class: "step-n num" }, String(n)), el("div", {}, el("h3", {}, title), sub ? el("p", { class: "sub" }, sub) : null));
   pages.shock = {
     build(root) {
       const st = S.sh, H = (this.H = {});
+      if (st.view === "all") st.view = "macro";
+      st.open = st.open || {};
+      if (!st.mode) st.mode = "none";
+      if (!SHOCK_T[st.stype]) st.stype = SHOCK_ORDER[0];
       if (!S.names.includes(st.soe)) st.soe = S.names[0];
       const yrs = uniq(S.en.filter((r) => r.Entity === st.soe).map((r) => r.Year)).sort((a, b) => a - b);
       if (!yrs.includes(st.year)) st.year = last(yrs);
@@ -1614,83 +2066,162 @@
       const ekey = st.soe + "|" + st.year;
       if (st.expoFor !== ekey) { st.expoSrc = E.soeExposures(base); st.expo = expoFor(base); st.expoFor = ekey; }
       const [sig, fallback] = volFor(st.soe, base.Sector);
-      const panel = card("Scenario", null, null, "top");
-      const get = (k) => (k in st.mags ? st.mags[k] : st.expo[k]);
-      const set = (k, v) => { if (k in st.mags) st.mags[k] = v; else st.expo[k] = v; };
+      this.sig = sig;
       H.fuelWarn = el("div");
-      const sl = ([k, label, mn, mx, step, f, help]) => {
-        const src = st.expoSrc[k];
-        return fSlider(label, { min: mn, max: mx, step, value: get(k), fmt: f, info: help, id: "sh-" + k, help: src ? `Starts at ${f(src[0])} — ${src[1]}` : null }, (v) => { set(k, v); this.fuelCheck(); this.schedule(); });
-      };
-      const tabs = [["fuel", "Fuel"], ["base", "Tariffs & collections"], ["cash", "Cash & financing"], ["fx", "FX"], ["rates", "Rates & revenue"], ["arrears", "Arrears & horizon"]];
-      const sub = el("div", { class: "subtabs", role: "tablist" });
-      const pbox = el("div", { class: "fields" });
-      const drawTab = () => {
-        pbox.replaceChildren(...SLIDERS[st.ptab].map(sl));
-        if (st.ptab === "fuel") pbox.append(this.pathField(), this.tariffBaseField(), H.fuelWarn);
-        if (st.ptab === "cash") pbox.append(...this.waterfallFields());
-        if (st.ptab === "base") pbox.append(...this.baseFields());
-        if (st.ptab === "arrears") {
-          pbox.append(
-            fSlider("Projection horizon (years)", { min: 1, max: 7, step: 1, value: st.H, fmt: (v) => String(v), info: "How many years into the future to project.", id: "sh-H" }, (v) => { st.H = v; st.D = Math.min(st.D, v); const d = $("#sh-D"); if (d) { d.max = v; d.value = st.D; d.dispatchEvent(new Event("input")); } this.schedule(); }),
-            fSlider("Shock active duration (years)", { min: 1, max: st.H, step: 1, value: Math.min(st.D, st.H), fmt: (v) => String(v), info: "How many of those years the shock is applied. After that it stops, but its effects on debt and equity carry forward.", id: "sh-D" }, (v) => { st.D = v; this.schedule(); }));
-        }
-        sub.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.t === st.ptab)));
-      };
-      tabs.forEach(([k, l]) => sub.appendChild(el("button", { role: "tab", type: "button", "data-t": k, onclick: () => { st.ptab = k; drawTab(); } }, l)));
-      drawTab();
-      const preset = (mags, D) => { Object.assign(st.mags, mags); if (D) st.D = Math.min(D, st.H); rebuild(); };
-      const oilPreset = () => {
-        const { fuel_shock_pct, fuel_shock_path = [], ...ex } = CFG.OIL_SHOCK_PRESET;
-        Object.assign(st.mags, ZERO_MAG, { fuel_shock_pct, fuel_shock_path: fuel_shock_path.slice() });
-        Object.assign(st.expo, ex);
-        st.H = Math.min(7, Math.max(st.H, 5, fuel_shock_path.length)); st.D = Math.min(st.D, st.H); // the path runs to year 5
-        rebuild();
-      };
-      const policy = (tu) => { st.mags.tariff_increase_pct = tu; Object.assign(st.expo, { tariff_passthrough: 0, fuel_subsidy_share: 1 }); rebuild(); };
-      const wfOn = (st.expo.waterfall_on || 0) > 0;
-      const waterfall = () => { if (wfOn) st.expo.waterfall_on = 0; else Object.assign(st.expo, CFG.WATERFALL_PRESET); rebuild(); };
-      panel.body.append(el("div", { class: "fields" },
-        el("div", { class: "fields two" },
-          fSelect("SOE", S.names, st.soe, (v) => { st.soe = v; st.year = null; rebuild(); }),
-          fSelect("Base year", yrs, st.year, (v) => { st.year = v; rebuild(); }, { num: true })),
-        el("p", { class: "note", style: "margin:0" }, el("b", {}, "Bottom-up exposures. "), `The exposure sliders start from this SOE's own data where the file carries them (fuel cost, FX debt, short-term debt, exposure shares), otherwise from sector or generic defaults — the line under each slider says which. Revenue volatility ${pct(sig, 1)} (${fallback ? "sector default — fewer than 3 years of data" : "from this SOE's own history"}).`),
-        el("div", { class: "presets" }, el("button", { class: "btn", type: "button", onclick: () => preset(ZERO_MAG) }, "No shock (baseline)"),
-          el("button", { class: "btn", type: "button", onclick: () => preset(STD_MAG, CFG.DEFAULT_SHOCK_PARAMS.shock_duration_years) }, "Standard stress (DSA/DSF)"),
-          el("button", { class: "btn-ghost", type: "button", onclick: () => { st.expoFor = null; rebuild(); } }, "Reset exposures to this SOE's data")),
-        el("div", { class: "presets" }, el("span", { class: "chips-label" }, "Oil shock:"),
-          el("button", { class: "btn", type: "button", onclick: oilPreset }, `Oil ${pctSig(CFG.OIL_SHOCK_PRESET.fuel_shock_pct)} with delayed State payment`),
-          el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0) }, "Option A: tariff freeze"),
-          el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0.1) }, "Option B: +10%"),
-          el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0.15) }, "Option B: +15%"),
-          el("button", { class: wfOn ? "btn" : "btn-ghost", type: "button", "aria-pressed": String(wfOn), onclick: waterfall,
-            title: "Priority of payments in a country order (Senegal, Ghana, Côte d'Ivoire, pari passu or custom). Creates no cash — a shortfall is left unpaid from the lowest rank up, or paid by the State (settings on the Cash & financing tab). Works on top of any scenario." },
-            wfOn ? "Cash waterfall: on" : "+ Cash waterfall"))),
-        el("hr", { class: "divider" }), sub, pbox, el("hr", { class: "divider" }),
+      const view = st.view;
+
+      /* 1. SOE and base year */
+      const c1 = el("div", { class: "card top panel-card" }, step(1, view === "backtest" ? "SOE" : "SOE and base year"),
+        el("div", { class: view === "backtest" ? "fields" : "fields two" }, fSelect("SOE", S.names, st.soe, (v) => { st.soe = v; st.year = null; rebuild(); }),
+          view === "backtest" ? null : fSelect("Base year", yrs, st.year, (v) => { st.year = v; rebuild(); }, { num: true })),
+        view === "backtest" ? null : el("p", { class: "note", style: "margin:8px 0 0" }, `Exposures start from ${st.soe}'s own data where the file has them, otherwise from sector defaults; the line under each slider says which. Revenue volatility ${pct(sig, 1)} (${fallback ? "sector default: fewer than 3 years of data" : "from its own history"}).`));
+      /* 2. expected fiscal cost: the formula first, as asked */
+      const nEfc = view === "macro" ? 1 : 2, nHor = view === "macro" ? 2 : 4;
+      const c2 = el("div", { class: "card panel-card" }, step(nEfc, "Expected fiscal cost settings", "EFC = PD × EAD × LGD"),
+        el("div", { class: "efc-formula", "aria-label": "Expected fiscal cost equals PD times EAD times LGD" },
+          el("span", {}, el("b", {}, "PD"), "chance of distress, from the distress score"), el("i", {}, "×"),
+          el("span", {}, el("b", {}, "EAD"), "how much is at stake"), el("i", {}, "×"),
+          el("span", {}, el("b", {}, "LGD"), "share the government bears")),
         el("div", { class: "fields" },
-          fSlider("LGD", { min: CFG.LGD_SLIDER_MIN, max: CFG.LGD_SLIDER_MAX, step: 1, value: st.lgd, fmt: (v) => v + "%", info: CFG.GLOSSARY.LGD }, (v) => { st.lgd = v; this.schedule(); }),
-          fSlider("EAD: share of total liabilities", { min: 0.5, max: 1, step: 0.1, value: st.ead, fmt: pct0, info: "Exposure at default as a share of the projected total liabilities. 60% and 80% are the sensitivity cases; 100% counts every liability." }, (v) => { st.ead = v; this.schedule(); }),
-          ...this.pdFields(),
-          gdpField(() => this.schedule()),
-          fSlider("Nominal GDP growth", { min: -0.05, max: 0.15, step: 0.005, value: S.growth, fmt: (v) => fmt(v * 100, 1) + "%/yr" }, (v) => { S.growth = v; this.schedule(); })));
-      H.view = seg([["single", "Single scenario"], ["mc", "Distribution (Monte Carlo)"], ["all", "All SOEs"]], st.view, (v) => { st.view = v; rebuild(); });
+          fSlider("LGD: share the government bears", { min: CFG.LGD_SLIDER_MIN, max: CFG.LGD_SLIDER_MAX, step: 1, value: st.lgd, fmt: (v) => v + "%", info: CFG.GLOSSARY.LGD }, (v) => { st.lgd = v; this.schedule(); }),
+          fSlider("EAD: share of total liabilities at stake", { min: 0.5, max: 1, step: 0.1, value: st.ead, fmt: pct0, info: "Exposure at default as a share of the projected total liabilities. 60% and 80% are the sensitivity cases; 100% counts every liability (as if the government stands behind the whole SOE)." }, (v) => { st.ead = v; this.schedule(); }),
+          el("p", { class: "note", style: "margin:0" }, el("b", {}, "PD "), view === "mc" ? "in Monte Carlo comes from a smooth curve through the rating steps." : "comes from the rating step of the projected distress score (method under Advanced settings)."),
+          fold(st.open, "gdp", "Show costs as a share of GDP", [el("div", { class: "fields" }, gdpField(() => this.schedule()),
+            fSlider("Nominal GDP growth", { min: -0.05, max: 0.15, step: 0.005, value: S.growth, fmt: (v) => fmt(v * 100, 1) + "%/yr" }, (v) => { S.growth = v; this.schedule(); }))])));
+      /* 3. the shock */
+      const c3 = el("div", { class: "card panel-card shock-card" }, step(3, "Shock", "Run no shock first, then the standard stress, then one shock at a time"),
+        seg([["none", "No shock"], ["standard", "Standard stress"], ["custom", "Custom shock"]], st.mode, (v) => this.setMode(v), "Shock"),
+        ...this.shockBody());
+      /* 4. horizon: not a shock, it applies to all of them */
+      const c4 = el("div", { class: "card panel-card" }, step(nHor, "Time horizon", "Applies to every shock"),
+        el("div", { class: "fields" },
+          fSlider("Years projected ahead", { min: 1, max: 7, step: 1, value: st.H, fmt: (v) => String(v), info: "How many years after the base year the accounts are rolled forward (a projection, not a forecast).", id: "sh-H" }, (v) => { st.H = v; st.D = Math.min(st.D, v); const d = $("#sh-D"); if (d) { d.max = v; d.value = st.D; d.dispatchEvent(new Event("input")); } this.schedule(); }),
+          fSlider("Years the shock lasts", { min: 1, max: st.H, step: 1, value: Math.min(st.D, st.H), fmt: (v) => String(v), info: "How many of those years the shock is applied. After that it stops, but the extra debt and lost equity carry forward.", id: "sh-D" }, (v) => { st.D = v; this.schedule(); })));
+      /* 5. analyst settings, folded */
+      const adv = el("details", { class: "card panel-card adv", open: st.open.adv ? true : null },
+        el("summary", {}, "Advanced settings (for analysts)", el("small", {}, "Cash financing · tariffs & collections · payment priority · PD method")),
+        el("p", { class: "note" }, "Starting values come from the data or the documented defaults (Technical notes). Leave them unless you know why to change them."),
+        fold(st.open, "cashfin", "How cash gaps are financed (all shocks)", [el("div", { class: "fields" }, ...CASH_FIN.map((d) => this.slider(d)))]),
+        fold(st.open, "base", "Tariffs & collections (baseline, not a shock)", [el("div", { class: "fields" }, ...this.baseFields())]),
+        fold(st.open, "wf", "Payment priority (cash waterfall), refinancing and borrowing cap", [el("div", { class: "fields" }, ...this.waterfallFields())]),
+        fold(st.open, "pd", "Probability of default (PD) method", [el("div", { class: "fields" }, ...this.pdFields())]),
+        el("div", { class: "presets", style: "margin-top:10px" }, el("button", { class: "btn-ghost", type: "button", onclick: () => { st.expoFor = null; rebuild(); } }, "Reset exposures to this SOE's data")));
+      adv.addEventListener("toggle", () => { st.open.adv = adv.open; });
+      const macroNote = el("div", { class: "card panel-card" }, el("h3", { style: "font-size:14px" }, "Portfolio macro shock"),
+        el("p", { class: "note", style: "margin-top:6px" }, "Its two settings are on the right. Every SOE starts from its latest year and keeps its own exposures; the expected fiscal cost settings and the time horizon below still apply."));
+      const btNote = el("div", { class: "card panel-card" }, el("h3", { style: "font-size:14px" }, "Model check"),
+        el("p", { class: "note", style: "margin-top:6px" }, "The shock, the year it hits and its size are set on the right. The projection runs from the year before the shock to the last year in the data."));
+      const panel = view === "macro" ? [macroNote, c2, c4] : view === "backtest" ? [c1, btNote, c2] : [c1, c2, c3, c4, adv];
+
+      H.view = seg([["single", "One SOE"], ["mc", "Monte Carlo simulation"], ["macro", "Portfolio macro shock"], ["backtest", "Model check"]], view === "all" ? "macro" : view, (v) => { st.view = v; rebuild(); }, "View");
       H.desc = el("p", { class: "note", style: "margin:8px 0 0" });
       H.strip = statStrip();
       H.out = el("div", { class: "stack", style: "margin-top:16px" });
       root.replaceChildren(
-        pageHead("DYNAMIC SIMULATION", "Shock Scenarios & Fiscal Risk", "Shocks hit balance-sheet and income-statement lines directly and compound over a multi-year horizon. Run the no-shock baseline first, then a shock; every stressed path is compared with the SOE's own no-shock path."),
+        pageHead("DYNAMIC SIMULATION", "Shock Scenarios", "What could make an SOE's expected fiscal cost grow? Pick an SOE and a shock, and compare with the same SOE's no-shock path. Results are projections from the model, not forecasts.",
+          el("button", { class: "btn", type: "button", onclick: () => goHowShock(st.mode === "custom" ? st.stype : null) }, "How a shock travels through the accounts →")),
         H.strip,
-        el("div", { class: "grid" }, el("div", { class: "s4 sticky-panel" }, panel.root), el("div", { class: "s8" }, el("div", { class: "card" }, el("div", { class: "row-ctl" }, el("div", { class: "fld" }, el("span", { class: "lbl" }, "View"), H.view)), H.desc), H.out)),
-        el("div", { class: "foot" },
-          el("div", {}, el("b", {}, "Simplifications. "), "Tax expense is held flat; net income carries the reported figure plus the shock's effect on EBIT and interest; any cash shortfall (losses, unpaid State compensation, trapped VAT) is paid first from the SOE's opening cash where the file reports it (above the floor on the Cash & financing tab), and the rest is borrowed — in current liabilities for the short-term share, otherwise as long-term debt; a later surplus repays short-term debt, then rebuilds the cash drawn; operating expense and revenue are held at base-year values."),
-          el("div", {}, el("b", {}, "Cash waterfall, refinancing and emergency support. "), "With the cash waterfall on (Cash & financing tab), the routed share of the SOE's cash (coverage × compliance × ramp-up) is paid out in the country order chosen there: taxes, levies and the operator fee; IPPs and fuel (pari passu or in either order); senior debt service and a reserve; the SOE's O&M floor; then its other costs and junior creditors. Tiers with the same rank share pro rata to their bills. The waterfall creates no cash: after the SOE's own cash, the routed shortfall is not borrowed but left unpaid from the lowest rank up — or paid by the State under that shortfall rule — as current liabilities that carry the late-payment interest set on the tab. A year that ends with debt service unpaid is rated D (optional). A later surplus pays the arrears in priority order and tops up the reserve; cash outside the waterfall is borrowed as before. Refinancing is a separate assumption: the chosen share of short-term bank debt is replaced by long-term loans in the start year, or later once the rating reaches the minimum set — current liabilities fall, total liabilities do not, and the rate difference is saved every year. The no-shock path uses the same policies, so the comparison isolates the shock; the Liquidity card compares the stressed path with and without the waterfall. With a borrowing cap, new borrowing stops where total liabilities would pass that share of total assets and the government injects the rest as equity (emergency support, a direct budget cost)."),
-          el("div", {}, el("b", {}, "Tariffs, collections and PD. "), "The cost-recovery ratio (Tariffs & collections tab) resets customer revenue to that share of full cost; the State compensates the share of the change set there, recognised in revenue and paid in cash at the in-year paid share. Uncollected customer bills become customer arrears, a current asset the SOE funds like any other cash gap. Demand growth scales sales and cash costs together; higher losses cut customer revenue at the same cost. In single-scenario views PD follows the selected rating bands, logistic tail, full logistic, or user method; Monte Carlo uses the bounded rating-anchored PD curve for expected fiscal cost (PD × EAD × LGD) without drawing actual defaults."),
-          el("div", {}, el("b", {}, "Fuel cost split. "), "The fuel-cost change is fuel share × oil linkage × operating expense × the fuel price shock — the slider for the shock years, or the year's value of the fuel price path when one is set (the tariff increase then applies in the path's non-zero years). A tariff increase (policy Option B) is applied first. What is left of the fuel-cost change is shared between customers (tariff pass-through, Case B), the government (compensation share, Case C) and the SOE (the rest, Case A). Government compensation is recognised as revenue when due but arrives as cash only at the in-year paid share; the rest is a receivable on the State."),
-          el("div", {}, el("b", {}, "Monte Carlo. "), "Fuel and FX shock magnitudes are always drawn from a correlated normal distribution around their sliders (with a fuel price path, fuel is drawn around the path's peak and each draw rescales the whole path); the interest-rate and revenue shocks are drawn too when their standard deviation is above zero, with the correlations you set. Every other parameter stays at its slider value. The seed is fixed, so identical settings reproduce identical results.")));
+        el("div", { class: "grid" }, el("div", { class: "s4 sticky-panel shock-panel" }, el("div", { class: "stack panel-stack" }, ...panel)),
+          el("div", { class: "s8" }, el("div", { class: "card" }, el("div", { class: "row-ctl" }, el("div", { class: "fld" }, el("span", { class: "lbl" }, "View"), H.view)), el("p", { class: "note view-note", style: "margin:6px 0 0" }, VIEW_NOTE[view] || ""), H.desc), H.out)),
+        el("details", { class: "plain tech-notes" }, el("summary", {}, "Technical notes: how the shock engine works"), el("div", { class: "foot", style: "margin-top:8px" },
+          el("div", {}, el("b", {}, "Simplifications. "), "Tax expense is held flat; net income carries the reported figure plus the shock's effect on EBIT and interest; any cash shortfall (losses, unpaid State compensation, trapped VAT) is paid first from the SOE's opening cash where the file reports it (above the floor), and the rest is borrowed — in current liabilities for the short-term share, otherwise as long-term debt; a later surplus repays short-term debt and the rest is held as cash; unpaid customer bills are a loss until collected (by default); operating expense and revenue are held at base-year values. The government-arrears write-down is capped at the non-cash current assets left, so total assets never turn negative."),
+          el("div", {}, el("b", {}, "Cash waterfall, refinancing and emergency support. "), "With the cash waterfall on (Advanced settings), the routed share of the SOE's cash (coverage × compliance × ramp-up) is paid out in the country order chosen there. The waterfall creates no cash: after the SOE's own cash, the routed shortfall is not borrowed but left unpaid from the lowest rank up — or paid by the State under that shortfall rule — as current liabilities that carry late-payment interest. Refinancing is a separate assumption. With a borrowing cap, new borrowing stops where total liabilities would pass that share of total assets and the government injects the rest as equity (emergency support, a direct budget cost)."),
+          el("div", {}, el("b", {}, "Tariffs, collections and PD. "), "The cost-recovery ratio resets customer revenue to that share of full cost; the State compensates the share of the change set there. Uncollected customer bills become customer arrears, which the SOE funds like any other cash gap; by default they are a loss until collected (Unpaid bills treated as a loss), so weaker collection never raises Z-EM. In single-SOE views PD follows the selected rating bands, logistic tail, full logistic, or user method; Monte Carlo and the portfolio macro shock use the rating-anchored PD curve for expected fiscal cost (PD × EAD × LGD) without drawing actual defaults."),
+          el("div", {}, el("b", {}, "Fuel cost split. "), "The fuel-cost change is fuel share × oil linkage × operating expense × the fuel price shock (or the year's value of the fuel price path). A tariff increase is applied first. What is left is shared between customers (pass-through, Case B), the government (compensation share, Case C) and the SOE (the rest, Case A). Government compensation is recognised as revenue when due but arrives as cash only at the in-year paid share."),
+          el("div", {}, el("b", {}, "Monte Carlo. "), "Fuel and FX shock sizes are drawn from a correlated normal distribution around the values set (with a fuel price path, fuel is drawn around the path's peak); the interest-rate and revenue shocks are drawn too when their standard deviation is above zero. Every other parameter stays at its value. The seed is fixed, so identical settings reproduce identical results."),
+          el("div", {}, el("b", {}, "Portfolio macro shock and model check. "), "The macro shock applies the same revenue fall and borrowing-cost rise to every SOE, scaled by a common severity drawn from a lognormal distribution (mean 1), and ranks SOEs by the median rise in final-year expected fiscal cost against their own no-shock path. The model check projects from the year before the shock with the SOE's own exposures and compares the projected distress score with the accounts of the following years: an in-sample check, not a formal validation."))));
       this.fuelCheck();
-      if (st.view === "single") this.buildSingle(); else if (st.view === "mc") this.buildMC(); else this.buildAll();
+      if (view === "single") this.buildSingle(); else if (view === "mc") this.buildMC(); else if (view === "macro") this.buildMacro(); else this.buildBack();
     },
-    schedule() { clearTimeout(this._t); this._t = setTimeout(() => this.render(), S.sh.view === "mc" ? 160 : 30); },
+    schedule() { clearTimeout(this._t); this._t = setTimeout(() => this.render(), ["mc", "macro"].includes(S.sh.view) ? 160 : 30); },
+    /** one slider bound to a magnitude (st.mags) or an exposure / setting (st.expo), with its data source under it */
+    slider([k, label, mn, mx, stp, f, help]) {
+      const st = S.sh, src = st.expoSrc[k];
+      const val = k in st.mags ? st.mags[k] : ok(st.expo[k]) ? st.expo[k] : CFG.DEFAULT_CASH_SETTINGS[k];
+      return fSlider(label, { min: mn, max: mx, step: stp, value: val, fmt: f, info: help, id: "sh-" + k, help: src ? `Starts at ${f(src[0])} — ${src[1]}` : null },
+        (v) => { if (k in st.mags) st.mags[k] = v; else st.expo[k] = v; this.fuelCheck(); this.schedule(); });
+    },
+    /** No shock / Standard stress / Custom: a custom shock starts from no shock, one type at a time */
+    setMode(v) {
+      const st = S.sh;
+      st.mode = v;
+      if (v === "standard") { Object.assign(st.mags, STD_MAG, { fuel_shock_path: [] }); st.D = Math.min(CFG.DEFAULT_SHOCK_PARAMS.shock_duration_years, st.H); }
+      else Object.assign(st.mags, ZERO_MAG, { fuel_shock_path: [] });
+      rebuild();
+    },
+    /** chips for every shock size that is not zero; click to edit it, × to remove it */
+    activeChips() {
+      const st = S.sh, m = st.mags, items = [], sig = this.sig || 0;
+      const add = (t, k, l) => items.push([t, k, l]);
+      if ((m.fuel_shock_path || []).some((v) => v !== 0)) add("fuel", "fuel_shock_path", `Fuel path ${m.fuel_shock_path.map((v) => Math.round(v * 100)).join("/")}%`);
+      else if (m.fuel_shock_pct) add("fuel", "fuel_shock_pct", `Fuel ${pctSig(m.fuel_shock_pct)}`);
+      if (m.tariff_increase_pct) add("fuel", "tariff_increase_pct", `Tariff ${pctSig(m.tariff_increase_pct)}`);
+      if (m.fx_shock_pct) add("fx", "fx_shock_pct", m.fx_shock_pct > 0 ? `Currency −${pct0(m.fx_shock_pct)}` : `Currency +${pct0(-m.fx_shock_pct)}`);
+      if (m.rate_shock_bps) add("rates", "rate_shock_bps", `Rates ${bpsF(m.rate_shock_bps)}`);
+      if (m.refinancing_spread_bps) add("rates", "refinancing_spread_bps", `Refinancing ${bpsF(m.refinancing_spread_bps)}`);
+      if (m.revenue_shock_std_devs) add("revenue", "revenue_shock_std_devs", `Revenue ${pctSig(m.revenue_shock_std_devs * sig)}`);
+      if (m.arrears_pct_of_revenue) add("arrears", "arrears_pct_of_revenue", `Arrears ${pct0(m.arrears_pct_of_revenue)} of revenue/yr`);
+      return el("div", { class: "active-chips" }, el("span", { class: "chips-label" }, items.length ? "Active:" : "No shock set yet: choose a size below."),
+        items.map(([t, k, l]) => el("span", { class: "achip" + (t === st.stype ? " on" : "") },
+          el("button", { type: "button", class: "achip-go", title: "Edit this shock", onclick: () => { st.stype = t; rebuild(); } }, l),
+          el("button", { type: "button", class: "achip-x", "aria-label": `Remove ${l}`, onclick: () => { if (k === "fuel_shock_path") st.mags.fuel_shock_path = []; else st.mags[k] = 0; rebuild(); } }, "×"))));
+    },
+    shockBody() {
+      const st = S.sh, sig = this.sig || 0;
+      if (st.mode === "none") return [el("p", { class: "note" }, "Baseline: the SOE's accounts rolled forward with nothing going wrong. Every shock is compared with this path.")];
+      if (st.mode === "standard") {
+        const m = STD_MAG;
+        return [el("div", { class: "std-list" }, [
+          ["Fuel", pctSig(m.fuel_shock_pct)], ["Currency", "−" + pct0(m.fx_shock_pct)], ["Interest rates", bpsF(m.rate_shock_bps)], ["Refinancing", bpsF(m.refinancing_spread_bps)],
+          ["Revenue", `${sgn(m.revenue_shock_std_devs, 1)} s.d. (${pctSig(m.revenue_shock_std_devs * sig)})`], ["Arrears", pct0(m.arrears_pct_of_revenue) + " of revenue/yr"]].map(([a, b]) => el("span", {}, a, " ", el("b", {}, b)))),
+          el("p", { class: "note" }, `All six shocks at once, for ${pl(Math.min(st.D, st.H), "year")}, at the sizes of the IMF–World Bank debt sustainability stress tests (DSA/DSF). To change one size or test one shock alone, choose Custom shock.`)];
+      }
+      const t = SHOCK_T[st.stype];
+      const out = [fSelect("Select shock type", SHOCK_ORDER.map((id) => [id, SHOCK_T[id].label]), st.stype, (v) => { st.stype = v; rebuild(); }, { id: "sh-stype" })];
+      this.H.chips = el("div"); put(this.H.chips, this.activeChips()); out.push(this.H.chips);
+      out.push(el("div", { class: "shock-info" },
+        el("p", {}, el("b", {}, "What it is. "), t.what), el("p", {}, el("b", {}, "Who it hits. "), t.who),
+        el("p", {}, el("b", {}, "Direction. "), t.direction), el("p", {}, el("b", {}, "Effect on the results. "), t.results),
+        el("a", { href: "#view-how", onclick: (e) => { e.preventDefault(); goHowShock(t.id); } }, "How this shock travels through the accounts →")));
+      // size first
+      const g = t.guide || {}, key = t.key;
+      const gLab = (v) => (st.stype === "rates" ? bpsF(v) : st.stype === "revenue" ? `${sgn(v, 1)} s.d. (${pctSig(v * sig)})` : st.stype === "arrears" ? pct0(v) : st.stype === "fx" ? "−" + pct0(v) : pctSig(v));
+      const setG = (v) => { st.mags[key] = v; if (st.stype === "fuel") st.mags.fuel_shock_path = []; rebuild(); };
+      out.push(el("div", { class: "blk-h" }, "1 · Size of the shock", info(CFG.SHOCK_SIZE_NOTE)),
+        el("div", { class: "presets guide" }, el("span", { class: "chips-label" }, "Size guide:"),
+          [["mild", "Mild"], ["standard", "Standard"], ["severe", "Severe"]].filter(([k]) => ok(g[k])).map(([k, l]) => el("button", { class: "btn-ghost", type: "button", title: `${l}: ${gLab(g[k])}`, "aria-pressed": String(st.mags[key] === g[k]), onclick: () => setG(g[k]) }, `${l} ${gLab(g[k])}`)),
+          el("button", { class: "btn-ghost", type: "button", onclick: () => setG(0) }, "Off")));
+      const sizes = st.stype === "revenue"
+        ? [fSlider("Revenue change (% of revenue)", { min: -0.5, max: 0.2, step: 0.01, value: (st.mags.revenue_shock_std_devs || 0) * sig, id: "sh-revpct",
+            fmt: (v) => `${pctSig(v)} · ${sig ? sgn(v / sig, 1) : "—"} s.d.`, info: "How much revenue falls in each shock year, for any reason. The tool also shows it in standard deviations (s.d.) of this SOE's own revenue growth; the DSA/DSF standard stress is −1 s.d." },
+            (v) => { st.mags.revenue_shock_std_devs = sig ? v / sig : 0; this.schedule(); })]
+        : SIZE[st.stype].map((d) => this.slider(d));
+      out.push(el("div", { class: "fields" }, ...sizes));
+      // then the structural factors
+      const strc = STRUCT[st.stype];
+      out.push(el("div", { class: "blk-h" }, "2 · Structural factors: how exposed this SOE is"),
+        el("p", { class: "note", style: "margin:0 0 8px" }, strc.length ? "No data for this SOE? Leave them at their starting values and test how much the answer depends on them. If you have the data, add it to the upload file (or send it to the team)." : "None for this shock: its size is set relative to the SOE's revenue, and the write-off is capped by what the government actually owes."),
+        strc.length ? el("div", { class: "fields" }, ...strc.map((d) => this.slider(d))) : null,
+        el("p", { class: "muted data-hint" }, el("b", {}, "Data that sharpens this: "), t.data));
+      if (st.stype === "fuel") {
+        const oilPreset = () => {
+          const { fuel_shock_pct, fuel_shock_path = [], ...ex } = CFG.OIL_SHOCK_PRESET;
+          Object.assign(st.mags, ZERO_MAG, { fuel_shock_pct, fuel_shock_path: fuel_shock_path.slice() });
+          Object.assign(st.expo, ex);
+          st.H = Math.min(7, Math.max(st.H, 5, fuel_shock_path.length)); st.D = Math.min(st.D, st.H);
+          rebuild();
+        };
+        const policy = (tu) => { st.mags.tariff_increase_pct = tu; Object.assign(st.expo, { tariff_passthrough: 0, fuel_subsidy_share: 1 }); rebuild(); };
+        out.push(this.H.fuelWarn, fold(st.open, "fuelmore", "More fuel options: tariff policy, price path, State compensation", [
+          el("div", { class: "fields" }, ...FUEL_MORE.map((d) => this.slider(d)), this.tariffBaseField(), this.pathField(),
+            el("div", { class: "presets" }, el("span", { class: "chips-label" }, "Country case (Senegal):"),
+              el("button", { class: "btn-ghost", type: "button", onclick: oilPreset }, `Oil ${pctSig(CFG.OIL_SHOCK_PRESET.fuel_shock_pct)} with delayed State payment`),
+              el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0) }, "Option A: tariff freeze"),
+              el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0.1) }, "Option B: +10%"),
+              el("button", { class: "btn-ghost", type: "button", onclick: () => policy(0.15) }, "Option B: +15%")))]));
+      }
+      return out;
+    },
     /** cash waterfall, refinancing and borrowing cap (Cash & financing tab) */
     waterfallFields() {
       const st = S.sh, e = st.expo, b = this.base();
@@ -1795,7 +2326,7 @@
         const seg3 = [["households", "households"], ["large_private", "large private"], ["public", "public administrations"]];
         const w = seg3.reduce((a, [k]) => a + Math.max(0, e["share_" + k] || 0), 0);
         const c = w > 0 ? seg3.reduce((a, [k]) => a + Math.max(0, e["share_" + k] || 0) * Math.min(1, Math.max(0, e["collect_" + k] ?? 1)), 0) / w : 1;
-        blend.textContent = `Blended collection rate ${pct(c, 1)} of billed sales (shares are weights and need not add up to 100%). ${c < 1 ? `${pct(1 - c, 1)} of each year's bills becomes customer arrears, a current asset the SOE has to fund.` : "100% = everything billed is collected (original model)."}`;
+        blend.textContent = `Blended collection rate ${pct(c, 1)} of billed sales (shares are weights and need not add up to 100%). ${c < 1 ? `${pct(1 - c, 1)} of each year's bills becomes customer arrears, which the SOE has to fund; the share treated as a loss (below) does not count as an asset.` : "100% = everything billed is collected (original model)."}`;
       };
       showBlend();
       return [
@@ -1817,6 +2348,7 @@
           sl2("Public administrations: collected", "collect_public", 0, 1, 0.01, pct0, "Share of public administrations' bills paid in the year.", showBlend)),
         blend,
         sl2("Customer arrears collected the next year", "customer_arrears_collected", 0, 1, 0.05, pct0, "Share of the customer arrears at the start of a year collected during it."),
+        sl2("Unpaid bills treated as a loss", "customer_arrears_provision_share", 0, 1, 0.05, pct0, "Share of each year's unpaid customer bills booked as a loss when billed (below EBIT). What is later collected of it comes back as income. 100% = an unpaid bill counts for nothing until paid, so lower collections cannot raise Z-EM. 0% = unpaid bills stay a full-value current asset (the earlier model), which can raise working capital (X1) when the cash gap is borrowed long-term."),
         head("Demand and losses"),
         sl2("Demand growth", "demand_growth", -0.05, 0.1, 0.005, (v) => (v ? sgn(v * 100, 1) + "%/yr" : "none"), "Sales and cash operating costs grow together each year, and the margin before depreciation grows with them. 0 = held at base-year values (original model)."),
         sl2("Rise in network losses", "losses_change", 0, 0.1, 0.005, (v) => (v ? "+" + fmt(v * 100, 1) + "% of sales" : "none"), "Extra technical and commercial losses: this share of customer revenue is lost at the same cost."),
@@ -1885,15 +2417,68 @@
     base() { const st = S.sh; return S.en.find((r) => r.Entity === st.soe && r.Year === st.year); },
     params(mags) { const st = S.sh, b = this.base(); return paramsFor(b, mags || st.mags, st.expo, st.D, st.H); },
     buildSingle() {
-      const H = this.H;
+      const H = this.H, st = S.sh;
       H.subsidy = el("div");
-      H.z = card("Z-EM trajectory", "Stressed path against the no-shock path for the same SOE"); H.z.body.append(legendRow([legendItem(LG.str, "Stressed"), legendItem(LG.base, "No shock"), legendItem(LG.act, "Shock active"), legendItem(LG.grey, "Grey zone"), legendItem(LG.dist, "Distress")]), el("div", { class: "chart" }));
-      H.e = card("Expected fiscal cost path", null); H.e.body.append(legendRow([legendItem(LG.str, "Stressed"), legendItem(LG.base, "No shock")]), el("div", { class: "chart" }));
-      H.imp = card("KPI impact (base → final year)", "Change in each Z-EM component; weighted = change × coefficient"); H.tor = card("Tornado — driver of Z-EM change", "Weighted contribution to the change in Z″, base year to final year"); H.tor.body.append(el("div", { class: "chart" }));
+      // Keep this explanation below the four result charts, collapsed by default.
+      // The state persists when shock parameters update or the page is rebuilt.
+      H.trans = card(null);
+      H.trans.body.append(
+        el("div", { class: "shock-travel-toolbar" },
+          el("a", { class: "btn-ghost", href: "#view-how", onclick: (e) => { e.preventDefault(); goHowShock(st.mode === "custom" ? st.stype : null); } }, "Step by step →")),
+        el("div"));
+      H.trans.root.classList.add("shock-travel-inner");
+      H.transFold = fold(st.open, "r-shock-travel", "How the shock travels", [H.trans.root]);
+      H.transFold.classList.add("card", "res-fold", "shock-travel-fold");
+      H.bz = card("Distress score: what moved it", "Final year, shock against no shock. Each bar is one health check, times its weight in the score."); H.bz.body.append(el("div", { class: "chart" }));
+      H.be = card("Expected fiscal cost: what moved it", "Final year, shock against no shock: a higher chance of distress, and more debt at stake."); H.be.body.append(el("div", { class: "chart" }));
+      H.z = card("Distress score path", "Shock against the no-shock path for the same SOE"); H.z.body.append(legendRow([legendItem(LG.str, "With the shock"), legendItem(LG.base, "No shock"), legendItem(LG.act, "Shock active"), legendItem(LG.grey, "Grey zone"), legendItem(LG.dist, "Distress zone")]), el("div", { class: "chart" }));
+      H.e = card("Expected fiscal cost path", null); H.e.body.append(legendRow([legendItem(LG.str, "With the shock"), legendItem(LG.base, "No shock")]), el("div", { class: "chart" }));
+      H.imp = card("Health checks, base year to final year", "Change in each ratio; weighted = change × its weight in the score");
       H.proj = card("Full projection", null);
       H.cash = card("Liquidity & State compensation", "Who pays for the fuel-cost change, what arrives as cash, and how the gap is funded");
-      H.wfs = card("Waterfall scenarios and sensitivity", "The review's four scenarios on the same baseline, then the cost-recovery ratio, compliance and collection");
-      H.out.replaceChildren(H.subsidy, H.cash.root, H.wfs.root, el("div", { class: "grid" }, el("div", { class: "s6" }, H.z.root), el("div", { class: "s6" }, H.e.root)), el("div", { class: "grid" }, el("div", { class: "s5" }, H.tor.root), el("div", { class: "s7" }, H.imp.root)), H.proj.root);
+      H.wfs = card("Payment-priority scenarios and sensitivity", "The review's four scenarios on the same baseline, then the cost-recovery ratio, compliance and collection");
+      const again = () => this.render();
+      H.cashFold = fold(st.open, "r-cash", "Cash, State compensation and payment priority", [H.cash.root], again);
+      H.tblFold = fold(st.open, "r-tables", "Background data: year-by-year tables and downloads", [el("div", { class: "stack" }, H.imp.root, H.proj.root)], again);
+      H.wfsFold = fold(st.open, "r-wfs", "Payment-priority scenarios and sensitivity (Senegal case)", [H.wfs.root], again);
+      [H.cashFold, H.tblFold, H.wfsFold].forEach((d) => d.classList.add("card", "res-fold"));
+      // paths first (how the score and the cost evolve), then the final-year bridges that explain them
+      H.out.replaceChildren(H.subsidy, el("div", { class: "grid" }, el("div", { class: "s6" }, H.z.root), el("div", { class: "s6" }, H.e.root)),
+        el("div", { class: "grid" }, el("div", { class: "s6" }, H.bz.root), el("div", { class: "s6" }, H.be.root)), H.transFold, H.cashFold, H.tblFold, H.wfsFold);
+    },
+    buildMacro() {
+      const st = S.sh, H = this.H;
+      const m = st.macro || (st.macro = { rev: 0.10, bps: 200, sev: 0.5, n: 300 });
+      H.mac = card("Portfolio-wide macro shock", "One broad shock hits every SOE at once, as in a pandemic or a commodity slump. It is not named after a single cause: set how much revenue falls and how much borrowing costs rise.", null, "top");
+      H.mac.body.append(el("div", { class: "fields three" },
+        fSlider("Revenue fall for every SOE", { min: 0, max: 0.4, step: 0.01, value: m.rev, fmt: (v) => (v ? "−" + pct0(v) : "none"), info: "The fall in each SOE's revenue in every shock year, as a share of its revenue." }, (v) => { m.rev = v; this.schedule(); }),
+        fSlider("Rise in borrowing costs", { min: 0, max: 600, step: 25, value: m.bps, fmt: (v) => (v ? bpsF(v) : "none"), info: "Applied to each SOE's floating-rate debt (its own share, or the default)." }, (v) => { m.bps = v; this.schedule(); }),
+        fSlider("Uncertainty about the size", { min: 0, max: 1, step: 0.05, value: m.sev, fmt: (v) => (v ? "±" + pct0(v) : "none: one run"), info: `The severity is drawn ${m.n} times (Monte Carlo) around the sizes set: the same draw hits every SOE, so they move together. 0 = one deterministic run.` }, (v) => { m.sev = v; this.schedule(); })));
+      H.rank = card("Which SOEs would add most to the fiscal cost", null);
+      H.rank.body.append(el("div", { class: "chart" }));
+      H.rankTbl = el("div");
+      H.macNote = el("div");
+      H.out.replaceChildren(H.mac.root, H.rank.root, H.rankTbl, H.macNote);
+    },
+    buildBack() {
+      const st = S.sh, H = this.H;
+      const bt = st.bt || (st.bt = { year: null, type: "revenue", size: { revenue: -0.10, fuel: 0.25, fx: 0.30, rates: 200, none: 0 }, dur: 1 });
+      const yrs = uniq(S.en.filter((r) => r.Entity === st.soe).map((r) => r.Year)).sort((a, b) => a - b);
+      const cands = yrs.filter((y) => yrs.includes(y - 1));
+      if (!cands.includes(bt.year)) bt.year = cands.includes(2020) ? 2020 : cands[0] ?? null;
+      H.bt = card("Model check: does the projection follow what happened?", "Start the model in the year before a known shock, let the shock hit, and compare the projected distress score with the score in the accounts of the following years. A model that tracks the past reasonably well can say something about the future.", null, "top");
+      if (!cands.length) { H.bt.body.append(el("p", { class: "note" }, `${st.soe} has only one year of data. The check needs at least two consecutive years.`)); H.out.replaceChildren(H.bt.root); return; }
+      const SZ = { revenue: [-0.5, 0.2, 0.01, (v) => pctSig(v), "Revenue change"], fuel: [-0.5, 1, 0.01, pctSig, "Fuel price change"], fx: [-0.3, 1, 0.01, pctSig, "Fall in the local currency"], rates: [-500, 1000, 25, bpsF, "Rise in interest rates"] };
+      const ctl = el("div", { class: "fields three" },
+        fSelect("Shock hits in", cands, bt.year, (v) => { bt.year = v; this.render(); }, { num: true, info: "The projection starts from the accounts of the year before. Example: COVID-19 hit in 2020, so the model starts from 2019." }),
+        fSelect("Shock", [["revenue", "Revenue fall (COVID-like)"], ["fuel", "Fuel price"], ["fx", "Currency fall"], ["rates", "Interest rates"], ["none", "No shock: pure projection"]], bt.type, (v) => { bt.type = v; rebuild(); }),
+        bt.type === "none" ? el("div") : fSlider(SZ[bt.type][4], { min: SZ[bt.type][0], max: SZ[bt.type][1], step: SZ[bt.type][2], value: bt.size[bt.type], fmt: SZ[bt.type][3] }, (v) => { bt.size[bt.type] = v; this.schedule(); }),
+        fSlider("Shock lasts", { min: 1, max: 3, step: 1, value: bt.dur, fmt: (v) => pl(v, "year") }, (v) => { bt.dur = v; this.schedule(); }));
+      H.bt.body.append(ctl);
+      H.btChart = card(null); H.btChart.body.append(legendRow([legendItem('<svg width="22" height="10" aria-hidden="true"><line x1="1" y1="5" x2="21" y2="5" class="ln"/></svg>', "Actual (from the accounts)"), legendItem(LG.str, "Model with the shock"), legendItem(LG.base, "Model, no shock"), legendItem(LG.act, "Shock active"), legendItem(LG.grey, "Grey zone"), legendItem(LG.dist, "Distress zone")]), el("div", { class: "chart" }));
+      H.btRead = el("div");
+      H.btAll = card("The same check for every SOE", "Same shock, same year · sorted by the average gap");
+      H.out.replaceChildren(H.bt.root, H.btChart.root, H.btRead, H.btAll.root);
     },
     drawPDCalibration(p) {
       const H = this.H, a = p.pd_logit_a, b = p.pd_logit_b;
@@ -2010,22 +2595,19 @@
         el("p", { class: "mc-dash-footnote" }, "P95 and median are percentiles of expected fiscal costs across simulated shock paths, not realised payouts. The PD calibration is illustrative."));
       H.out.replaceChildren(modelJourney(true), H.pdModel.root, c.root, H.mcres, modelNotes());
     },
-    buildAll() {
-      const H = this.H;
-      H.all = card("All SOEs under these shocks", "Latest year of each SOE as the base year · sorted by the rise in final-year EFC against the no-shock path · select a row to open it in Single scenario",
-        seg([["own", "Each SOE's own exposures"], ["panel", "Panel exposures for all"]], S.sh.allExpo, (v) => { S.sh.allExpo = v; this.render(); }, "Exposures"));
-      H.out.replaceChildren(H.all.root);
-    },
     render() {
-      const st = S.sh, H = this.H, b = this.base();
+      const st = S.sh, H = this.H;
+      if (st.view === "macro") { put(H.desc); this.renderMacro(S.gdp ? E.gdpPath(S.gdp, S.growth, st.H) : null); return; }
+      if (st.view === "backtest") { put(H.desc); this.renderBack(); return; }
+      const b = this.base();
       if (!b) return;
       const p = this.params(), gs = S.gdp ? E.gdpPath(S.gdp, S.growth, st.H) : null;
-      H.desc.replaceChildren(el("b", {}, "Active shocks: "), E.describeShocks(p) + (st.view === "all" ? "" : ` · ${st.soe}, base year ${st.year}`));
+      if (H.chips) put(H.chips, this.activeChips());
+      H.desc.replaceChildren(el("b", {}, "Active shocks: "), E.describeShocks(p) + ` · ${st.soe}, base year ${st.year}`);
       if (H.wfEffectNote || H.debtEffectNote) {
         const wfOn = (p.waterfall_on || 0) > 0;
         const debtOn = (p.default_on_missed_debt || 0) > 0;
         let debtMiss = false, unpaid = 0, routed = 0, maxZDiff = 0;
-        // A single reference path is enough to explain the switch; do not rerun the full Monte Carlo.
         if (st.view === "single" || wfOn) {
           const path = E.runScenario(b, p, st.H);
           debtMiss = path.some(r => (r["Missed Debt Service"] || 0) > 0);
@@ -2040,17 +2622,16 @@
           ? "OFF · All cash gaps use normal cash-first financing and borrowing."
           : `ON · Routed cash up to ${pct0(routed)} in this scenario; unpaid waterfall bills: ${money(unpaid)}. ` +
             (routed === 0 ? "No cash is routed yet: check coverage, compliance and start year." :
-             st.view === "single" && maxZDiff < 0.00001 ? "Z-EM is unchanged: prioritising payments does not create new cash; check the arrears and creditor comparison below." :
-             "See Liquidity & State compensation for cash, arrears and creditor changes.");
+             st.view === "single" && maxZDiff < 0.00001 ? "The distress score is unchanged: prioritising payments does not create new cash; check the arrears and creditor comparison." :
+             "See Cash, State compensation and payment priority for cash, arrears and creditor changes.");
         if (H.debtEffectNote) H.debtEffectNote.textContent = !debtOn
-          ? "OFF · Missed debt service does not force a D rating or override single-scenario PD."
-          : st.view === "mc" ? "ON · Single-scenario sensitivity only. Monte Carlo does not override its PD or sample realised defaults."
-          : debtMiss ? "ON · At least one year has missed debt service: check the default probability and projection cards for the effect."
+          ? "OFF · Missed debt service does not force a D rating or override single-SOE PD."
+          : st.view === "mc" ? "ON · Single-SOE sensitivity only. Monte Carlo does not override its PD or sample realised defaults."
+          : debtMiss ? "ON · At least one year has missed debt service: check the chance of distress and the projection tables."
           : "ON but no missed debt service occurs with these assumptions; the PD and EFC therefore stay unchanged.";
       }
       if (st.view === "single") this.renderSingle(b, p, gs);
-      else if (st.view === "mc") this.renderMC(b, p, gs);
-      else this.renderAll(gs);
+      else this.renderMC(b, p, gs);
     },
     renderCash(path, base, p, noWf, gs) {
       const st = S.sh, H = this.H, f = last(path), f0 = path[0], fb = last(base);
@@ -2162,44 +2743,72 @@
       const st = S.sh, H = this.H;
       const p0 = this.params(ZERO_MAG);
       const path = E.costPath(E.runScenario(b, p, st.H), st.lgd, gs, st.ead, p), base = E.costPath(E.runScenario(b, p0, st.H), st.lgd, gs, st.ead, p0);
-      const f = last(path), f0 = path[0], fb = last(base), mig = f0.Zone !== f.Zone;
+      const f = last(path), f0 = path[0], fb = last(base);
       const subT = sum(path.map((r) => r["Direct Fuel Subsidy"])), hasSub = !!p.fuel_subsidy_share;
       const fp = p.fuel_shock_path && p.fuel_shock_path.length ? p.fuel_shock_path.slice(0, st.H) : null, nYrs = fp ? fp.filter((v) => v !== 0).length : Math.min(st.D, st.H);
-      put(H.subsidy, subT ? el("div", { class: "alert-box warn", style: "margin-bottom:16px" }, el("span", {}, el("b", {}, `State fuel compensation: ${money(subT, true)} over ${pl(nYrs, "year")}`),
+      put(H.subsidy, subT ? el("div", { class: "alert-box warn", style: "margin-bottom:0" }, el("span", {}, el("b", {}, `State fuel compensation: ${money(subT, true)} over ${pl(nYrs, "year")}`),
         subT > 0 ? ` — a budget outlay on top of the expected fiscal cost, because the government absorbs ${pct0(p.fuel_subsidy_share)} of the fuel-cost change (Case C).` : ` — negative: cheaper fuel lowers the ${pct0(p.fuel_subsidy_share)} share the government covers, a budget saving.`,
         gs ? ` That is ${pctS(subT / gs[1])} of year-1 GDP.` : ""), (() => { const sup = sum(path.map((r) => r["Emergency Support"])); return sup > 0 ? el("span", {}, el("br"), el("b", {}, `Emergency government support: ${money(sup, true)}`), ` — capital injected once the SOE hits its borrowing cap, also a budget outlay on top of the expected fiscal cost${gs ? ` (${pctS(sup / gs[1])} of year-1 GDP)` : ""}.`) : null; })()) : null);
+      // headline: one distress indicator (zone and why), the expected fiscal cost, zone migration, chance of distress
+      const zf = ZLABEL[zk(f.Zone)] || f.Zone, zb = ZLABEL[zk(fb.Zone)] || fb.Zone;
+      const moves = zoneRank(f.Zone) - zoneRank(f0.Zone), movesVsBase = zoneRank(f.Zone) - zoneRank(fb.Zone);
+      const migV = moves === 0 ? "No change" : moves < 0 ? `Down ${pl(-moves, "zone")}` : `Up ${pl(moves, "zone")}`;
+      const cpd = E.cumulativePd(path.slice(1).map((r) => r.PD)), cpd0 = E.cumulativePd(base.slice(1).map((r) => r.PD));
+      const dft = path.find((r) => r["Debt Default"] > 0);
       put(H.strip,
-        tile(`Z-EM in ${f["Calendar Year"]}`, zk(f.Zone), ZLABEL[zk(f.Zone)], fmt(f.Z_EM, 2), `from ${fmt(f0.Z_EM, 2)}`, `${st.soe} · no shock ${fmt(fb.Z_EM, 2)} · base year ${f0["Calendar Year"]}`),
-        tile("Final-year EFC", null, null, money(f.EFC), CUR, `No shock: ${money(fb.EFC)} · ${sgn(fb.EFC ? (f.EFC / fb.EFC - 1) * 100 : NaN, 0)}%`),
-        tile("Zone migration", mig ? "watch" : "ok", mig ? "Yes" : "No", mig ? "Yes" : "No", "", `${f0.Zone} → ${f.Zone} by ${f["Calendar Year"]}`),
-        tile("Final-year EFC / GDP", null, null, gs ? pctS(f.EFC_GDP) : "—", "", gs ? `GDP projected at ${fmt(S.growth * 100, 1)}%/yr` : "Enter GDP in the panel to populate"),
-        hasSub ? tile("State compensation", subT > 0 ? "watch" : "ok", subT > 0 ? "Recognised" : "Saving", money(subT), CUR, `government share ${pct0(p.fuel_subsidy_share)} · ${pct0(p.comp_paid_share ?? 1)} paid in-year`) : null,
-        (() => {
-          const cpd = E.cumulativePd(path.slice(1).map((r) => r.PD)), cpd0 = E.cumulativePd(base.slice(1).map((r) => r.PD));
-          const dft = path.find((r) => r["Debt Default"] > 0);
-          return tile("Default probability over the horizon", dft || cpd >= 0.5 ? "alert" : cpd > cpd0 ? "watch" : null, dft ? "Default" : null, pctAuto(cpd), "",
-            (dft ? `debt service missed in ${dft["Calendar Year"]}: rated D, PD ${pctAuto(dft.PD)} · ` : "") + `no shock ${pctAuto(cpd0)} · ${PD_METHODS.find(([k]) => k === (p.pd_method || "rating"))[1].toLowerCase()} · cumulative 1 − Π(1 − PD)`);
-        })());
+        tile(`Distress indicator, ${f["Calendar Year"]}`, zk(f.Zone), zf, zf, `score ${fmt(f.Z_EM, 2)}`,
+          `${st.soe}: ${distressWhy(f)}. No shock: ${zb} (${fmt(fb.Z_EM, 2)}).`),
+        tile(`Expected fiscal cost, ${f["Calendar Year"]}`, f.EFC > fb.EFC * 1.005 ? "watch" : null, f.EFC > fb.EFC * 1.005 ? "Rises" : null, money(f.EFC), CUR,
+          `no shock ${money(fb.EFC)} · ${sgn(fb.EFC ? (f.EFC / fb.EFC - 1) * 100 : NaN, 0)}%` + (gs ? ` · ${pctS(f.EFC_GDP)} of GDP` : "")),
+        tile("Zone migration", moves < 0 ? "alert" : movesVsBase < 0 ? "watch" : "ok", moves < 0 ? "Worse" : moves > 0 ? "Better" : "Same", migV, "",
+          `${f0.Zone} in ${f0["Calendar Year"]} → ${f.Zone} in ${f["Calendar Year"]}` + (movesVsBase !== 0 ? ` (no shock: ${fb.Zone})` : "") + ". Zones: safe, grey, distress."),
+        tile(`Chance of distress over ${pl(st.H, "year")}`, dft || cpd >= 0.5 ? "alert" : cpd > cpd0 + 1e-9 ? "watch" : null, dft ? "Default" : null, pctAuto(cpd), "",
+          (dft ? `debt service missed in ${dft["Calendar Year"]}: rated D · ` : "") + `no shock ${pctAuto(cpd0)} · at least one year of distress, 1 − Π(1 − PD)`),
+        hasSub ? tile("State compensation", subT > 0 ? "watch" : "ok", subT > 0 ? "Recognised" : "Saving", money(subT), CUR, `government share ${pct0(p.fuel_subsidy_share)} · ${pct0(p.comp_paid_share ?? 1)} paid in-year`) : null);
+      // how the shock travels: the chain of results, shock against no shock
+      const y1 = path[1] || f, b1 = base[1] || fb;
+      const gapOf = (pp) => sum(pp.slice(1).map((r) => (r["Cash Funding Gap"] || 0) + (r["Cash Drawdown"] || 0) + (r["Unpaid Under Waterfall"] || 0) + (r["Emergency Support"] || 0)));
+      const gS = gapOf(path), gB = gapOf(base);
+      const dTxt = (d, fmtD, upBad) => { const z = Math.abs(d) < 1e-9 * (1 + Math.abs(d)); return [z ? "no change" : (d > 0 ? "+" : "−") + fmtD(Math.abs(d)), z ? "zero" : (d > 0) === upBad ? "bad" : "good"]; };
+      const shockOn = MAGS.some((k) => (k === "fuel_shock_path" ? (st.mags[k] || []).some((v) => v !== 0) : (st.mags[k] || 0) !== 0));
+      const steps = [
+        ["Shock", !shockOn ? "none" : st.mode === "standard" ? "Standard stress" : clip(E.describeShocks(p).split(" · ")[0].replace(/ — active.*/, ""), 44), shockOn ? (st.mode === "standard" ? "all six shocks · " : "") + `${pl(nYrs, "year")} from ${f0["Calendar Year"] + 1}` : "baseline only", null],
+        [`Operating profit, ${y1["Calendar Year"]}`, money(y1.EBIT), "vs no shock", dTxt(y1.EBIT - b1.EBIT, money, false)],
+        [`Net income, ${y1["Calendar Year"]}`, money(y1["Net Income"]), "vs no shock", dTxt(y1["Net Income"] - b1["Net Income"], money, false)],
+        ["Cash gap to fill, all years", money(gS), "vs no shock", dTxt(gS - gB, money, true)],
+        [`Debt, ${f["Calendar Year"]}`, money(f["Total Liabilities"]), "vs no shock", dTxt(f["Total Liabilities"] - fb["Total Liabilities"], money, true)],
+        [`Distress score, ${f["Calendar Year"]}`, `${fmt(f.Z_EM, 2)} · ${f.Zone}`, "vs no shock", dTxt(f.Z_EM - fb.Z_EM, (v) => fmt(v, 2), false)],
+        [`Expected fiscal cost, ${f["Calendar Year"]}`, money(f.EFC, true), `PD ${pctAuto(f.PD)} · vs no shock`, dTxt(f.EFC - fb.EFC, money, true)],
+      ];
+      put(H.trans.body.lastChild, el("ol", { class: "trans" }, steps.map(([t, v, s0, d], i) => el("li", { class: "trans-step" + (i === 0 ? " is-shock" : "") + (d ? " d-" + d[1] : "") },
+          el("span", { class: "trans-t" }, t), el("b", { class: "trans-v num" }, v), el("span", { class: "trans-d num" }, d ? d[0] : s0), d ? el("span", { class: "trans-s" }, s0) : null))),
+        el("p", { class: "note" }, shockOn ? `Read left to right: the shock changes ${st.soe}'s accounts, the gap is borrowed, the health checks weaken and the expected fiscal cost moves. Every number is compared with the same SOE's no-shock path.` : "No shock is set: this is the no-shock path. Choose Standard stress or a Custom shock in step 3."));
+      // bridges: what moved the score, and what moved the cost
+      bridge(H.bz.body.firstChild, fb.Z_EM, ["X1", "X2", "X3", "X4"].map((k) => ({ label: HEALTH_S[k], sub: `${k} ×${CFG.ZEM_COEFFICIENTS[k]}`, v: (f[k] - fb[k]) * CFG.ZEM_COEFFICIENTS[k] })), f.Z_EM,
+        { startLabel: "No shock", startSub: String(fb["Calendar Year"]), endLabel: "Shock", endSub: f.Zone, fmt: (v) => fmt(v, 2), fmtD: (v) => sgn(v, 2), aria: "Distress score bridge from no shock to the shock, by health check" });
+      const pdEff = (f.PD - fb.PD) * fb.EAD * f.LGD, eadEff = f.PD * (f.EAD - fb.EAD) * f.LGD;
+      bridge(H.be.body.firstChild, fb.EFC, [{ label: "Chance (PD)", sub: `${pctAuto(fb.PD)} → ${pctAuto(f.PD)}`, v: pdEff }, { label: "Debt (EAD)", sub: `${money(fb.EAD)} → ${money(f.EAD)}`, v: eadEff }], f.EFC,
+        { upBad: true, startLabel: "No shock", startSub: String(fb["Calendar Year"]), endLabel: "Shock", endSub: CUR || "", fmt: (v) => money(v), fmtD: (v) => (v > 0 ? "+" : "−") + money(Math.abs(v)), yFmt: (t, s2) => moneyTick(t, s2), L: 62, aria: "Expected fiscal cost bridge: effect of the chance of distress and of the debt at stake" });
       const wfP = Object.assign({}, p, { waterfall_on: 0 });
       const noWf = (p.waterfall_on || 0) > 0 && !p.legacy_loss_assets ? E.costPath(E.runScenario(b, wfP, st.H), st.lgd, gs, st.ead, wfP) : null;
       this.renderCash(path, base, p, noWf, gs);
-      this.renderScenarios(b, p, gs);
+      H.cashFold.hidden = H.cash.root.hidden;
+      H.cash.root.hidden = false;
+      if (H.wfsFold.open || (p.waterfall_on || 0) > 0) this.renderScenarios(b, p, gs);
       const xs = path.map((r) => r["Calendar Year"]);
-      const tipRows = (i) => [[fmt(path[i].Z_EM, 2), `stressed · ${path[i].Rating} · ${path[i].Zone}`], [fmt(base[i].Z_EM, 2), `no shock · ${base[i].Rating}`], [money(path[i].EFC), `EFC stressed (no shock ${money(base[i].EFC)})`]];
-      lines(H.z.body.lastChild, xs, [{ vals: base.map((r) => r.Z_EM), cls: "ln-base", dot: "prev", skipFirstDot: true, label: "No shock" }, { vals: path.map((r) => r.Z_EM), cls: "ln-str", dot: "now", label: "Stressed" }],
+      const tipRows = (i) => [[fmt(path[i].Z_EM, 2), `with the shock · ${path[i].Rating} · ${path[i].Zone}`], [fmt(base[i].Z_EM, 2), `no shock · ${base[i].Rating}`], [money(path[i].EFC), `EFC with the shock (no shock ${money(base[i].EFC)})`]];
+      lines(H.z.body.lastChild, xs, [{ vals: base.map((r) => r.Z_EM), cls: "ln-base", dot: "prev", skipFirstDot: true, label: "No shock" }, { vals: path.map((r) => r.Z_EM), cls: "ln-str", dot: "now", label: "With the shock" }],
         { zones: true, active: [1, Math.min(st.D, st.H)], xLab: (i) => (i === 0 ? `${xs[i]} base` : String(xs[i])), tip: tipRows, tipTitle: (i) => `${st.soe} · ${xs[i]}`, endLabel: { series: 1, fmt: (v) => fmt(v, 2) } });
       const useG = !!gs, key = useG ? "EFC_GDP" : "EFC";
       H.e.head.querySelector("h3").textContent = useG ? "Expected fiscal cost / GDP — path" : `Expected fiscal cost path${CUR ? " (" + CUR + ")" : ""}`;
       const yF = useG ? (t) => pctS(t) : (t, s) => moneyTick(t, s);
-      lines(H.e.body.lastChild, xs, [{ vals: base.map((r) => r[key]), cls: "ln-base", dot: "prev", skipFirstDot: true, label: "No shock" }, { vals: path.map((r) => r[key]), cls: "ln-str", dot: "now", label: "Stressed" }],
-        { zeroFloor: true, yFmt: yF, L: 62, xLab: (i) => (i === 0 ? `${xs[i]} base` : String(xs[i])), tipTitle: (i) => `${st.soe} · ${xs[i]}`, tip: (i) => [[useG ? pctS(path[i][key]) : money(path[i][key]), `stressed · PD ${pctAuto(path[i].PD)}`], [useG ? pctS(base[i][key]) : money(base[i][key]), "no shock"]], endLabel: { series: 1, fmt: (v) => (useG ? pctS(v) : money(v)) } });
+      lines(H.e.body.lastChild, xs, [{ vals: base.map((r) => r[key]), cls: "ln-base", dot: "prev", skipFirstDot: true, label: "No shock" }, { vals: path.map((r) => r[key]), cls: "ln-str", dot: "now", label: "With the shock" }],
+        { zeroFloor: true, yFmt: yF, L: 62, xLab: (i) => (i === 0 ? `${xs[i]} base` : String(xs[i])), tipTitle: (i) => `${st.soe} · ${xs[i]}`, tip: (i) => [[useG ? pctS(path[i][key]) : money(path[i][key]), `with the shock · PD ${pctAuto(path[i].PD)}`], [useG ? pctS(base[i][key]) : money(base[i][key]), "no shock"]], endLabel: { series: 1, fmt: (v) => (useG ? pctS(v) : money(v)) } });
       const imp = E.kpiImpact(path), impB = E.kpiImpact(base);
-      H.imp.body.replaceChildren(simpleTable(["Component", "Base", "Final", "Weighted ΔZ", "vs no shock"],
-        imp.map((r, i) => [el("td", { title: r.Component, style: "white-space:nowrap" }, el("b", {}, r.key), " ", el("span", { class: "muted" }, SHORT[r.key])), fmt(r.base, 3), fmt(r.final, 3), sgn(r.weighted, 2), sgn(r.weighted - impB[i].weighted, 2)]), { right: (i) => i >= 1, cls: "compact" }),
-        el("p", { class: "note" }, "Weighted ΔZ = (final − base ratio) × coefficient. “vs no shock” measures the same against the no-shock path's final year, which isolates the effect of the shock itself."));
-      const tor = imp.slice().sort((a, b2) => Math.abs(b2.weighted) - Math.abs(a.weighted));
-      hbars(H.tor.body.firstChild, tor.map((r) => ({ label: r.key, sub: SHORT[r.key], v: r.weighted, cls: "bar" + (r.weighted < 0 ? " neg" : ""), lab: sgn(r.weighted, 2), tipTitle: r.Component, tip: [[sgn(r.weighted, 3), "weighted contribution to ΔZ″"], [`${fmt(r.base, 3)} → ${fmt(r.final, 3)}`, "ratio, base → final"]] })), { L: 120, R: 60, nTicks: 4 });
-      const heads = ["Year", "EBIT", "Equity", "Liabilities", "Z-EM", "No shock", "Zone", "Rating", "PD", "EFC", ...(hasSub ? ["State compensation"] : []), ...(gs ? ["EFC / GDP"] : [])];
+      H.imp.body.replaceChildren(simpleTable(["Health check", "Base", "Final", "Weighted Δ score", "vs no shock"],
+        imp.map((r, i) => [el("td", { title: r.Component, style: "white-space:nowrap" }, el("b", {}, r.key), " ", el("span", { class: "muted" }, HEALTH[r.key])), fmt(r.base, 3), fmt(r.final, 3), sgn(r.weighted, 2), sgn(r.weighted - impB[i].weighted, 2)]), { right: (i) => i >= 1, cls: "compact" }),
+        el("p", { class: "note" }, "Weighted Δ = (final − base ratio) × weight. “vs no shock” measures the same against the no-shock path's final year, which isolates the effect of the shock itself."));
+      const heads = ["Year", "EBIT", "Equity", "Liabilities", "Distress score", "No shock", "Zone", "Rating", "PD", "EFC", ...(hasSub ? ["State compensation"] : []), ...(gs ? ["EFC / GDP"] : [])];
       H.proj.body.replaceChildren(simpleTable(heads, path.map((r, i) => [String(r["Calendar Year"]) + (i === 0 ? " base" : ""), money(r.EBIT), money(r.Equity), money(r["Total Liabilities"]), fmt(r.Z_EM, 2), fmt(base[i].Z_EM, 2), el("td", {}, zoneChip(r.Zone)), r.Rating, pctAuto(r.PD), money(r.EFC), ...(hasSub ? [money(r["Direct Fuel Subsidy"])] : []), ...(gs ? [pctS(r.EFC_GDP)] : [])]), { right: (i) => i >= 1 && i !== 6 && i !== 7, cls: "compact" }),
         el("div", { style: "margin-top:10px" }, dataButtons(() => toCSV(["Calendar Year", "EBIT", "Interest Expense", "Retained Earnings", "Equity", "Total Liabilities", "Total Assets", "Current Assets", "X1", "X2", "X3", "X4", "Z_EM", "Z_EM_no_shock", "Zone", "Rating", "PD", "EAD", "EFC", "Direct Fuel Subsidy", "GDP", "EFC_GDP", "Current Liabilities", "Net Income", "Fuel Cost Change", "Tariff Increase Revenue", "State Compensation Paid", "State Compensation Receivable", "Compensation Provision", "Trapped VAT Credits", "Cash Funding Gap", "Cash Drawdown", "New Short-term Debt", "Supplier Arrears", "New Long-term Debt", "Cash", "Interest on New Debt", "Current Ratio", "Adjusted Current Ratio", "Debt to Assets", "Refinanced Debt", "Interest Saved", "Emergency Support", "Cumulative Emergency Support", "Tariff Share of RMA",
           "Unpaid Under Waterfall", "Underfunded Operations", "Arrears to IPPs", "Arrears to Fuel Suppliers", "Missed Debt Service", "Arrears on Own Operations", "Reserve Account", "Reserve Draw", "Reserve Top-up",
@@ -2236,6 +2845,7 @@
         Object.assign(st.expo, x.sc.set);
         if (x.sc.oil_shock && !shockOn) { Object.assign(st.mags, ZERO_MAG, { fuel_shock_pct: oil.fuel_shock_pct, fuel_shock_path: oil.fuel_shock_path.slice() }); st.H = Math.min(7, Math.max(st.H, 3)); }
         else if (!x.sc.oil_shock) Object.assign(st.mags, ZERO_MAG, { fuel_shock_path: [] });
+        if (x.sc.oil_shock) { st.mode = "custom"; st.stype = "fuel"; } else st.mode = "none";
         rebuild();
       };
       const anyState = rows.some((x) => at(x.path)["Cumulative State Shortfall Payment"]), anyDft = rows.some((x) => x.path.some((r) => r["Debt Default"] > 0));
@@ -2272,7 +2882,7 @@
         t2,
         el("h3", { style: "font-size:13.5px;margin:16px 0 6px" }, `Sensitivity: collection rate of public administrations (${yF})`),
         t3,
-        el("p", { class: "note" }, "Customer arrears are current assets and the bills left unpaid to fund them are current liabilities, so when the current ratio is below 1 weaker collection can even lift X1 and Z-EM; the adjusted current ratio leaves the arrears out and shows the squeeze."),
+        el("p", { class: "note" }, "Customer arrears are funded like any other cash gap. By default unpaid bills are a loss until collected, so weaker collection lowers Z-EM; if Unpaid bills treated as a loss is set below 100%, the rest counts as a current asset and, with a current ratio below 1, weaker collection can lift X1. The adjusted current ratio leaves the arrears out and shows the squeeze."),
         el("p", { class: "note" }, "The review expects the waterfall to improve X1 and liquidity mainly when the tariff gap is small, and Z-EM to barely move when it is large. Here the waterfall creates no cash: differences between the columns come from late-payment versus borrowing interest, a default when debt service goes unpaid, supplier and State responses, and rating-dependent refinancing. Whether the State receivable counts in current assets (Tariffs & collections tab) can move X1 more than the waterfall."));
     },
     renderMC(b, p, gs) {
@@ -2329,46 +2939,118 @@
         el("div", { style: "margin-top:10px" }, dataButtons(() => toCSV(["sim", "fuel_shock_pct", "fx_shock_pct", ...(m.rsd > 0 ? ["rate_shock_bps"] : []), ...(m.vsd > 0 ? ["revenue_shock_std_devs"] : []), "MC_PD_Model", "Z_EM_final", "Zone_final", "PD_final", "EAD_final", "EFC_final", "PD_Full_Logistic", "EFC_Full_Logistic", "PD_Rating_Anchored", "EFC_Rating_Anchored"],
           sims.map((s, i) => [i, s.fuel, s.fx, ...(m.rsd > 0 ? [s.draw.rate] : []), ...(m.vsd > 0 ? [s.draw.revenue] : []), last(s.path).MC_PD_Model, last(s.path).Z_EM, last(s.path).Zone, last(s.path).PD, last(s.path).EAD, last(s.path).EFC, last(s.path).PD_Full_Logistic,last(s.path).EFC_Full_Logistic,last(s.path).PD_Rating_Anchored,last(s.path).EFC_Rating_Anchored])), `monte_carlo_${st.soe}.csv`)));
     },
-    renderAll(gs) {
-      const st = S.sh, H = this.H;
-      const own = st.allExpo === "own";
-      const expoFn = own ? (r) => Object.assign(expoFor(r), { fuel_subsidy_share: st.expo.fuel_subsidy_share }, Object.fromEntries(POLICY_KEYS.map((k) => [k, st.expo[k]]))) : () => st.expo;
-      const res = stressAll(S.en, st.mags, expoFn, st.D, st.H, st.lgd, S.gdp, S.growth, st.ead).map((x) => Object.assign(x, { de: (last(x.str).EFC || 0) - (last(x.base).EFC || 0), sub: sum(x.str.map((r) => r["Direct Fuel Subsidy"])) })).sort((a, b2) => b2.de - a.de);
-      const hasSub = res.some((x) => x.sub);
-      {
-        const n = res.length, drops = res.filter((x) => x.drop), tB0 = sum(res.map((x) => last(x.base).EFC)), tS0 = sum(res.map((x) => last(x.str).EFC));
-        const up = tB0 ? (tS0 / tB0 - 1) * 100 : NaN, topR = res[0], dist = res.filter((x) => last(x.str).Zone === "Distress").length;
-        put(H.strip,
-          countTile("Drop a zone vs no shock", drops.length, n, drops.length ? drops.slice(0, 3).map((x) => x.row.Entity).join(", ") + (drops.length > 3 ? "…" : "") : "every SOE keeps its zone"),
-          tile("Portfolio EFC, stressed", ok(up) && up > 0 ? "watch" : "ok", ok(up) && up > 0 ? "Rises" : "Flat", money(tS0), CUR, `no shock ${money(tB0)} · ${sgn(up, 0)}%`),
-          topR ? tile("Largest rise in EFC", null, null, (topR.de >= 0 ? "+" : "") + money(topR.de), CUR, `${topR.row.Entity} · ${topR.row.Sector}`) : null,
-          countTile("In distress at the horizon", dist, n, `Z″ ≤ ${CFG.Z_DISTRESS_CUTOFF} under these shocks`),
-          hasSub ? tile("State compensation", "watch", "Recognised", money(sum(res.map((x) => x.sub))), CUR, "all SOEs, over the shock years") : null);
-      }
-      const lastY = res.length ? last(res[0].base)["Calendar Year"] : "";
-      const t = el("table");
-      const heads = ["SOE", "Z″ base", "Z″ no shock", "Z″ stressed", "Zone drop", "EFC no shock", "EFC stressed", "Δ EFC", ...(hasSub ? ["State compensation"] : []), ...(gs ? ["Δ / GDP"] : [])];
-      t.className = "compact";
-      t.appendChild(el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: i ? "r" : "" }, h)))));
-      const tb = el("tbody");
-      let tB = 0, tS = 0;
-      res.forEach((x) => {
-        const fb = last(x.base), fs = last(x.str); tB += fb.EFC || 0; tS += fs.EFC || 0;
-        const tr = el("tr", { class: "pick" + (x.row.Entity === st.soe ? " sel" : ""), tabindex: "0" }, nameCell(x.row.Entity, `${x.row.Sector} · ${x.row.Year}`), el("td", { class: "r" }, fmt(x.row.Z_EM, 2)), el("td", { class: "r" }, fmt(fb.Z_EM, 2)),
-          statusCell(zk(fs.Zone), fmt(fs.Z_EM, 2), fs.Rating, "r"), el("td", { class: "r" }, x.drop ? stChip("alert", "Yes") : stChip("none", "No")),
-          el("td", { class: "r" }, money(fb.EFC)), el("td", { class: "r" }, money(fs.EFC)), el("td", { class: "r" }, (x.de >= 0 ? "+" : "") + money(x.de)), hasSub ? el("td", { class: "r" }, money(x.sub)) : null, gs ? el("td", { class: "r" }, pctS(x.de / last(gs))) : null);
-        const pick = () => { st.soe = x.row.Entity; st.year = x.row.Year; st.view = "single"; rebuild(); };
-        tr.addEventListener("click", pick);
-        tr.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
-        tb.appendChild(tr);
+    /** portfolio macro shock: one common shock, many severities, every SOE's own exposures → a ranking of who adds most */
+    renderMacro(gs) {
+      const st = S.sh, H = this.H, m = st.macro;
+      const rows = latestOf(S.en), D = Math.min(st.D, st.H), Hh = st.H, n = m.sev > 0 ? m.n : 1;
+      const g = normals(20261026), ks = Array.from({ length: n }, () => (m.sev > 0 ? Math.exp(m.sev * g() - (m.sev * m.sev) / 2) : 1));
+      const pdP = { pd_method: "rating_smooth" };
+      const run = (r, ex, mags) => { const pp = Object.assign(paramsFor(r, mags, ex, D, Hh), pdP); return E.costPath(E.runScenario(r, pp, Hh), st.lgd, gs, st.ead, pp); };
+      const res = rows.map((r) => {
+        const ex = expoFor(r), sig = volFor(r.Entity, r.Sector)[0];
+        const base = last(run(r, ex, ZERO_MAG));
+        const out = ks.map((k) => {
+          const f = last(run(r, ex, Object.assign({}, ZERO_MAG, { revenue_shock_std_devs: sig ? -(m.rev * k) / sig : 0, rate_shock_bps: m.bps * k })));
+          return { de: (f.EFC || 0) - (base.EFC || 0), dz: f.Z_EM - base.Z_EM, drop: zoneRank(f.Zone) < zoneRank(base.Zone), zone: f.Zone, z: f.Z_EM };
+        });
+        const q = (key, x) => E.quantile(out.map((o) => o[key]), x);
+        return { r, base, out, med: q("de", 0.5), lo: q("de", 0.05), hi: q("de", 0.95), dz: q("dz", 0.5), zMed: q("z", 0.5), drop: out.filter((o) => o.drop).length / out.length };
       });
-      t.append(tb, el("tfoot", {}, el("tr", {}, el("td", {}, "Portfolio"), el("td"), el("td"), el("td"), el("td", { class: "r" }, `${res.filter((x) => x.drop).length} of ${res.length}`), el("td", { class: "r" }, money(tB)), el("td", { class: "r" }, money(tS)), el("td", { class: "r" }, (tS - tB >= 0 ? "+" : "") + money(tS - tB)), hasSub ? el("td", { class: "r" }, money(sum(res.map((x) => x.sub)))) : null, gs ? el("td", { class: "r" }, pctS((tS - tB) / last(gs))) : null)));
-      H.all.body.replaceChildren(el("div", { class: "tbl-wrap" + (res.length > 15 ? " tall" : "") }, t),
-        el("p", { class: "note" }, `Z″ and EFC columns are for the final projection year, ${lastY}. ` + (own
-          ? "Each SOE uses its own exposures from the data (sector or generic defaults where the file has none) and its own revenue volatility; the shock sizes, horizon and fuel subsidy share are as set in the panel."
-          : `Every SOE uses the exposure values set in the panel for ${st.soe}; revenue volatility is each SOE's own.`) + " Zone drop means the stressed path falls at least one zone below the no-shock path in some projection year."),
-        el("div", { style: "margin-top:8px" }, dataButtons(() => toCSV(["Entity", "Sector", "Base year", "Z_EM_base", "Z_EM_no_shock_final", "Z_EM_stressed_final", "Zone_stressed_final", "Zone_drop", "EFC_no_shock_final", "EFC_stressed_final", "EFC_change"],
-          res.map((x) => [x.row.Entity, x.row.Sector, x.row.Year, x.row.Z_EM, last(x.base).Z_EM, last(x.str).Z_EM, last(x.str).Zone, x.drop ? "Yes" : "No", last(x.base).EFC, last(x.str).EFC, x.de])), "all_soes_under_shock.csv")));
+      // how often each SOE is among the three largest in a draw
+      const top3 = Object.fromEntries(res.map((x) => [x.r.Entity, 0]));
+      ks.forEach((_, i) => res.map((x) => [x.r.Entity, x.out[i].de]).sort((a, b) => b[1] - a[1]).slice(0, 3).forEach(([nm]) => { top3[nm]++; }));
+      res.sort((a, b) => b.med - a.med);
+      res.forEach((x) => { x.zone = E.classifyZone(x.zMed); });
+      const tot = sum(res.map((x) => Math.max(0, x.med))), tl = sum(res.map((x) => x.r["Total Liabilities"]));
+      res.forEach((x, i) => { x.share = tot ? Math.max(0, x.med) / tot : NaN; x.tlShare = tl ? x.r["Total Liabilities"] / tl : NaN; x.flag = i < 3 && x.tlShare < 0.05 && x.share > 0.15; });
+      const top = res[0], t3 = sum(res.slice(0, 3).map((x) => Math.max(0, x.med)));
+      const drops = res.filter((x) => x.drop >= 0.5);
+      const fy = top ? last(run(top.r, expoFor(top.r), ZERO_MAG))["Calendar Year"] : "";
+      put(H.strip,
+        top ? tile("Adds most to the fiscal cost", "alert", "Rank 1", top.r.Entity, "", `${top.r.Sector} · ${pct(top.share, 0)} of the added cost · in the top three in ${pct(top3[top.r.Entity] / n, 0)} of draws`) : null,
+        tile("Share of the three largest", null, null, pct(tot ? t3 / tot : NaN, 0), "", `of the added expected fiscal cost, median draw · ${res.slice(0, 3).map((x) => x.r.Entity).join(", ")}`),
+        countTile("Drop a zone (median draw)", drops.length, res.length, drops.length ? drops.slice(0, 3).map((x) => x.r.Entity).join(", ") + (drops.length > 3 ? "…" : "") : "every SOE keeps its zone"),
+        tile("Draws", null, null, n.toLocaleString("en-US"), "", m.sev > 0 ? `severity ±${pct0(m.sev)} around revenue −${pct0(m.rev)} and +${fmt(m.bps, 0)} bps` : "one run at the sizes set"));
+      H.rank.head.querySelector("h3").textContent = "Which SOEs would add most to the fiscal cost";
+      const sub = H.rank.head.querySelector(".sub") || H.rank.head.firstChild.appendChild(el("p", { class: "sub" }));
+      sub.textContent = `Rise in expected fiscal cost in ${fy} against each SOE's own no-shock path · dot = median draw${n > 1 ? ", line = 5th to 95th percentile" : ""} · select an SOE to open it in One SOE`;
+      const pick = (x) => () => {
+        st.soe = x.r.Entity; st.year = x.r.Year; st.view = "single"; st.mode = "custom"; st.stype = "revenue";
+        Object.assign(st.mags, ZERO_MAG, { fuel_shock_path: [], revenue_shock_std_devs: (() => { const sg = volFor(x.r.Entity, x.r.Sector)[0]; return sg ? -m.rev / sg : 0; })(), rate_shock_bps: m.bps });
+        st.D = D; rebuild(); window.scrollTo({ top: 0 });
+      };
+      if (!H.rankMore) { H.rankMore = el("div", { class: "btn-row", style: "margin-top:8px" }); H.rank.body.appendChild(H.rankMore); }
+      put(H.rankMore, moreToggle(res.length, !!m.all, (v) => { m.all = v; this.render(); }, `Show the ${LIMIT} largest only`));
+      rankChart(H.rank.body.firstChild, (m.all ? res : res.slice(0, LIMIT)).map((x) => ({ label: x.r.Entity, sub: `${x.r.Sector} · ${x.base.Zone} → ${x.zone || ""}`.replace(/ → $/, ""), med: x.med, lo: n > 1 ? x.lo : x.med, hi: n > 1 ? x.hi : x.med, lab: (x.med >= 0 ? "+" : "−") + money(Math.abs(x.med)), flag: x.flag, onPick: pick(x),
+        tip: [[(x.med >= 0 ? "+" : "−") + money(Math.abs(x.med), true), "median rise in expected fiscal cost"], ...(n > 1 ? [[`${money(x.lo)} to ${money(x.hi)}`, "5th to 95th percentile"]] : []), [pct(x.share, 0), "of the added cost"], [pct(top3[x.r.Entity] / n, 0), "of draws in the top three"], [`${fmt(x.base.Z_EM, 2)} → ${fmt(x.zMed, 2)}`, "distress score, no shock → shock"]] })),
+        { tick: (t, s2) => moneyTick(t, s2) });
+      const tbl = simpleTable(["Rank", "SOE", "Added EFC (median)", ...(n > 1 ? ["5th–95th percentile"] : []), "Share of added cost", "In top three", "Distress score: no shock → shock", "Zone drop", "Share of portfolio debt"],
+        res.map((x, i) => [String(i + 1), el("td", { class: "name" }, el("span", { class: "nm" }, x.r.Entity), el("span", { class: "sec" }, x.r.Sector)), (x.med >= 0 ? "+" : "−") + money(Math.abs(x.med)), ...(n > 1 ? [`${money(x.lo)} to ${money(x.hi)}`] : []),
+          pct(x.share, 0), pct(top3[x.r.Entity] / n, 0), `${fmt(x.base.Z_EM, 2)} → ${fmt(x.zMed, 2)}`, x.drop >= 0.5 ? stChip("alert", pct(x.drop, 0) + " of draws") : x.drop > 0 ? stChip("watch", pct(x.drop, 0) + " of draws") : stChip("none", "No"), el("td", {}, pct(x.tlShare, 0), x.flag ? el("span", { class: "flag", style: "margin-left:6px" }, "check data") : null)]),
+        { cls: "compact", right: (i) => i >= 2 && i !== 6 });
+      put(H.rankTbl, fold(st.open, "r-macro-tbl", "Ranking as a table, with downloads", [el("div", { class: "card" }, tbl, el("div", { style: "margin-top:10px" },
+        dataButtons(() => toCSV(["rank", "Entity", "Sector", "base_year", "added_EFC_median", "added_EFC_p5", "added_EFC_p95", "share_of_added_cost", "share_of_draws_in_top3", "Z_no_shock", "Z_shock_median", "zone_drop_share_of_draws", "share_of_portfolio_liabilities"],
+          res.map((x, i) => [i + 1, x.r.Entity, x.r.Sector, x.r.Year, x.med, x.lo, x.hi, x.share, top3[x.r.Entity] / n, x.base.Z_EM, x.zMed, x.drop, x.tlShare])), "portfolio_macro_shock_ranking.csv")))]));
+      const flagged = res.filter((x) => x.flag);
+      put(H.macNote, el("div", { class: "card" }, el("h3", { style: "font-size:14px;margin-bottom:6px" }, "How to read this"),
+        el("ul", { class: "caveats" },
+          el("li", {}, el("b", {}, "A ranking, not a total. "), "It is nearly impossible for all SOEs to fail at once, so the tool does not add up their costs under the same shock. The question is which SOEs drive the cost when a broad shock hits. The portfolio's expected fiscal cost from the latest accounts is on the ", go("efc", "Expected Fiscal Cost"), " tab."),
+          el("li", {}, el("b", {}, "A check on the model too. "), "If an SOE that holds little of the portfolio's debt comes out on top, look at its data before drawing conclusions." + (flagged.length ? ` Flagged here: ${flagged.map((x) => `${x.r.Entity} (${pct(x.tlShare, 0)} of portfolio debt)`).join(", ")}.` : " No SOE is flagged.")),
+          el("li", {}, el("b", {}, "Same shock, own exposures. "), `Every SOE gets the same revenue fall and borrowing-cost rise for ${pl(D, "year")} of ${Hh}, starting from its latest accounts; the rate rise works through its own floating-rate share. PD comes from the smooth curve used in Monte Carlo, so small changes count.`),
+          el("li", {}, el("b", {}, "Next step. "), "Select an SOE to open it in One SOE with this shock, or test it in a deep dive (for power utilities, the energy-sector model)."))));
+    },
+    /** in-sample check: from the year before a known shock, does the projection follow the accounts? */
+    renderBack() {
+      const st = S.sh, H = this.H, bt = st.bt;
+      if (!H.btChart) { put(H.strip); return; }
+      const one = (soe) => {
+        const rows = S.en.filter((r) => r.Entity === soe).sort((a, b) => a.Year - b.Year);
+        const b0 = rows.find((r) => r.Year === bt.year - 1);
+        if (!b0) return null;
+        const lastY = last(rows).Year, Hh = Math.min(7, lastY - b0.Year);
+        if (Hh < 1) return null;
+        const ex = expoFor(b0), sig = volFor(soe, b0.Sector)[0], v = bt.size[bt.type] || 0;
+        const mags = Object.assign({}, ZERO_MAG, { fuel_shock_path: [] });
+        if (bt.type === "revenue") mags.revenue_shock_std_devs = sig ? v / sig : 0;
+        else if (bt.type === "fuel") mags.fuel_shock_pct = v;
+        else if (bt.type === "fx") mags.fx_shock_pct = v;
+        else if (bt.type === "rates") mags.rate_shock_bps = v;
+        const pN = paramsFor(b0, ZERO_MAG, ex, bt.dur, Hh), pS = paramsFor(b0, mags, ex, bt.dur, Hh);
+        const pathN = E.runScenario(b0, pN, Hh), pathS = E.runScenario(b0, pS, Hh);
+        const xs = pathS.map((r) => r["Calendar Year"]), act = xs.map((y) => { const r = rows.find((q) => q.Year === y); return r ? r.Z_EM : NaN; });
+        const actZ = xs.map((y) => { const r = rows.find((q) => q.Year === y); return r ? r.Zone : null; });
+        const idx = xs.map((_, i) => i).filter((i) => i > 0 && ok(act[i]));
+        const mae = (pp) => mean(idx.map((i) => Math.abs(pp[i].Z_EM - act[i])));
+        const zoneHit = idx.filter((i) => pathS[i].Zone === actZ[i]).length;
+        const iL = idx.length ? last(idx) : 0, dirA = act[iL] - act[0], dirM = pathS[iL].Z_EM - pathS[0].Z_EM;
+        return { soe, b0, xs, act, pathN, pathS, idx, maeS: mae(pathS), maeN: mae(pathN), zoneHit, dirOk: idx.length ? Math.sign(dirA) === Math.sign(dirM) || Math.abs(dirA) < 0.05 : null, Hh };
+      };
+      const x = one(st.soe);
+      if (!x) { put(H.strip); H.btChart.body.lastChild.replaceChildren(el("p", { class: "note" }, `No accounts for ${st.soe} in ${bt.year - 1}, the year before the shock.`)); put(H.btRead); return; }
+      const nY = x.idx.length;
+      put(H.strip,
+        tile("Average gap: model with shock vs actual", x.maeS < 0.5 ? "ok" : x.maeS < 1.5 ? "watch" : "alert", x.maeS < 0.5 ? "Close" : x.maeS < 1.5 ? "Some gap" : "Large gap", fmt(x.maeS, 2), "score points", `over ${pl(nY, "year")} after ${x.b0.Year} · no-shock model: ${fmt(x.maeN, 2)}`),
+        tile("Same zone as the accounts", x.zoneHit === nY ? "ok" : x.zoneHit >= nY / 2 ? "watch" : "alert", null, `${x.zoneHit} of ${nY}`, "years", "safe, grey or distress, year by year"),
+        tile("Direction of change", x.dirOk ? "ok" : "alert", x.dirOk ? "Matches" : "Differs", x.dirOk ? "Same" : "Opposite", "", `actual ${sgn(x.act[last(x.idx)] - x.act[0], 2)} vs model ${sgn(last(x.pathS).Z_EM - x.pathS[0].Z_EM, 2)} by ${x.xs[last(x.idx)]}`));
+      lines(H.btChart.body.lastChild, x.xs, [
+        { vals: x.pathN.map((r) => r.Z_EM), cls: "ln-base", dot: "prev", skipFirstDot: true, label: "Model, no shock" },
+        { vals: x.pathS.map((r) => r.Z_EM), cls: "ln-str", dot: "now", skipFirstDot: true, label: "Model with the shock" },
+        { vals: x.act, cls: "ln", dot: "hl", label: "Actual" }],
+        { zones: true, active: [1, Math.min(bt.dur, x.Hh)], xLab: (i) => (i === 0 ? `${x.xs[i]} start` : String(x.xs[i])), tipTitle: (i) => `${st.soe} · ${x.xs[i]}`,
+          tip: (i) => [[fmt(x.act[i], 2), "actual (accounts)"], [fmt(x.pathS[i].Z_EM, 2), "model with the shock"], [fmt(x.pathN[i].Z_EM, 2), "model, no shock"]], endLabel: { series: 2, fmt: (v) => fmt(v, 2) } });
+      const better = x.maeS < x.maeN - 0.01;
+      put(H.btRead, el("div", { class: "card" }, summaryBox(
+        `Starting from ${st.soe}'s ${x.b0.Year} accounts, with the shock hitting in ${bt.year}, the projected distress score is on average **${fmt(x.maeS, 2)} points** away from the score in the accounts, and in the same zone in **${x.zoneHit} of ${nY}** years. ` +
+        (bt.type === "none" ? "No shock is applied: this is a pure projection." : better ? `Adding the shock brings the projection closer to what happened (the no-shock projection is ${fmt(x.maeN, 2)} points away).` : `The no-shock projection is ${fmt(x.maeN, 2)} points away, so this shock size does not explain the path better; try another size or type.`) +
+        " There will always be a gap: the model holds revenue and costs at base-year levels except for the shock, while the real years brought other changes too.", "Reading — rule-based, generated from the numbers"),
+        el("p", { class: "note" }, "This is an in-sample check of the projection, not a formal validation, and with demo data the accounts are invented. It shows whether the mechanics move the score in the right direction and by a plausible amount when a known shock hits.")));
+      const all = S.names.map(one).filter(Boolean).sort((a, b) => a.maeS - b.maeS);
+      const tblAll = all.length ? simpleTable(["SOE", "Start year", "Years compared", "Average gap, with shock", "Average gap, no shock", "Same zone", "Direction"],
+        all.map((y) => [el("td", { class: "name" }, el("span", { class: "nm" }, y.soe), el("span", { class: "sec" }, y.b0.Sector)), String(y.b0.Year), String(y.idx.length), fmt(y.maeS, 2), fmt(y.maeN, 2), `${y.zoneHit} of ${y.idx.length}`, y.dirOk ? stChip("ok", "Same") : stChip("alert", "Opposite")]),
+        { cls: "compact", right: (i) => i >= 1 && i <= 5 }) : null;
+      H.btAll.body.replaceChildren(
+        all.length ? summaryBox(`Across **${pl(all.length, "SOE")}**: the projection with the shock is on average **${fmt(mean(all.map((y) => y.maeS)), 2)} points** from the accounts (${fmt(mean(all.map((y) => y.maeN)), 2)} without the shock), lands in the same zone in **${sum(all.map((y) => y.zoneHit))} of ${sum(all.map((y) => y.idx.length))}** SOE-years, and moves in the same direction for **${all.filter((y) => y.dirOk).length} of ${all.length}** SOEs.`, "In-sample check across the portfolio") : el("p", { class: "note" }, `No SOE has accounts for ${bt.year - 1}.`),
+        tblAll ? fold(st.open, "r-bt-all", `Every SOE, as a table (${all.length})`, [tblAll]) : null);
     },
   };
 
@@ -2397,6 +3079,7 @@
       H.res = card("Result", null);
       root.replaceChildren(
         pageHead("GOVERNMENT SUPPORT", "Strategic SOEs & Government-Related Entity Uplift", "How important is this SOE to the government (Role), and how tightly linked (Link)? Together they set a bounded uplift above the SOE's own Z-EM-derived rating, capped by the sovereign's rating and tightened automatically if the SOE's rating is falling fast or the sovereign outlook turns negative."),
+        el("div", { class: "alert-box hint", style: "margin-bottom:16px" }, el("b", {}, "Kept off the tab bar for now. "), "This view rates support from an investor's point of view, which the debt team may question, and the public-service-obligation (PSO) angle is not mature yet. It will be revisited with the hidden-subsidies and PSO work. Nothing here feeds PD or expected fiscal cost."),
         H.strip,
         el("div", { class: "grid" }, el("div", { class: "s4 sticky-panel" }, sov.root), el("div", { class: "s8 stack" }, H.tbl.root, el("div", { class: "grid" }, el("div", { class: "s7" }, H.det.root), el("div", { class: "s5" }, H.res.root)))),
         el("div", { class: "foot" }, el("div", {}, el("b", {}, "Simplified proxy, not S&P's methodology. "), "The Role × Link mapping and uplift ranges are editable in config.py. Uplift only raises a rating, never above the tier's ceiling, and is reported for comparison only — it does not feed PD or EFC, which stay on the standalone rating.")));
@@ -2490,6 +3173,8 @@
       if (r.Zone === "Distress") f.push("distress");
       if (r.Equity <= 0) f.push("neg_equity");
       if ((ok(r.debt_to_ebitda) && r.debt_to_ebitda > SPEC.debt_to_ebitda.red_cut) || r.EBITDA <= 0) f.push("debt_ebitda");
+      if (RULE_BY.interest_cover && ok(r.interest_coverage) && (r["Interest Expense"] || 0) > 0 && r.interest_coverage < SPEC.interest_coverage.red_cut) f.push("interest_cover");
+      if (RULE_BY.liquidity && ok(r.current_ratio) && r.current_ratio < SPEC.current_ratio.red_cut) f.push("liquidity");
       if (stress[r.Entity] && stress[r.Entity].drop) f.push("stress_drop");
       if (r.Zone === "Grey") f.push("grey");
       const nc = E.notchChange(S.en, r.Entity)[2];
@@ -2502,11 +3187,14 @@
     });
     return { hits, by };
   }
-  function signalBoard(rows, by) {
+  function signalBoard(rows, by, onPick, sel) {
     const board = el("div", { class: "zboard" });
     ["alert", "watch", "ok"].forEach((k) => {
       const list = rows.filter((r) => by[r.Entity].level === k);
-      const cards = el("div", { class: "zcards" }, list.map((r) => el("div", { class: "ctry" }, el("span", {}, el("span", { class: "nm" }, r.Entity), el("span", { class: "zs" }, by[r.Entity].rules.map((id) => RULE_BY[id].short).join(" · "))), el("span", { class: "zv" }, fmt(r.Z_EM, 2)))));
+      const cards = el("div", { class: "zcards" }, list.map((r) => {
+        const kids = [el("span", {}, el("span", { class: "nm" }, r.Entity), el("span", { class: "zs" }, by[r.Entity].rules.map((id) => RULE_BY[id].short).join(" · "))), el("span", { class: "zv" }, fmt(r.Z_EM, 2))];
+        return onPick ? el("button", { type: "button", class: "ctry pick-soe" + (r.Entity === sel ? " sel" : ""), "aria-pressed": String(r.Entity === sel), onclick: () => onPick(r.Entity) }, ...kids) : el("div", { class: "ctry" }, ...kids);
+      }));
       board.appendChild(el("div", { class: "zcol " + k }, el("h4", {}, el("span", {}, el("i", { "aria-hidden": "true" }, GLYPH[k] + " "), STLABEL[k]), el("span", { class: "cnt" }, pl(list.length, "SOE"))), list.length ? cards : el("div", { class: "empty" }, "None")));
     });
     return board;
@@ -2514,42 +3202,73 @@
   pages.warning = {
     build(root) {
       const H = (this.H = {});
-      H.rules = card(null); H.board = card("Signal board", "Each SOE sits under the most severe rule it triggers, with every rule it triggers listed");
-      H.tl = card("Score history", "Z″, rating and PD by year, then the standard-stress projection");
+      H.board = card("Signal board", "Each SOE under its most severe signal · select an SOE to see what to do");
+      H.plan = card("Action plan", null, null, "top");
+      H.rules = card("Trigger rules by issue", "Each rule, the follow-up it calls for, and the SOEs that fire it");
       H.strip = statStrip();
       root.replaceChildren(
-        pageHead("EARLY WARNING", "Trigger rules", `Example rules that link SOE financial health to pre-agreed fiscal responses, evaluated on the latest year of each SOE shown. The stress rule uses the standard stress (DSA/DSF convention) over ${CFG.MC_HORIZON_YEARS} years.`),
+        pageHead("EARLY WARNING", "Trigger rules and follow-up", `Rules that link an SOE's financial health to a pre-agreed response, evaluated on the latest year of each SOE shown. The stress rule uses the standard stress (DSA/DSF convention) over ${CFG.MC_HORIZON_YEARS} years.`),
         H.strip,
-        el("div", { class: "grid" }, el("div", { class: "s12" }, H.rules.root), el("div", { class: "s7" }, H.board.root), el("div", { class: "s5" }, H.tl.root)),
-        el("div", { class: "foot" }, el("div", {}, "Rules and actions are illustrative and live in config.TRIGGER_RULES. KPI cutoffs are illustrative.")));
+        el("div", { class: "grid" }, el("div", { class: "s5" }, H.board.root), el("div", { class: "s7" }, H.plan.root), el("div", { class: "s12" }, H.rules.root)),
+        el("div", { class: "foot" }, el("div", {}, "Rules, cut-offs and actions are illustrative starting points (config.TRIGGER_RULES). The follow-up steps reflect common SOE-oversight practice and still need to be agreed with the Ministry of Finance and aligned with World Bank, IMF and governance-team guidance before use.")));
     },
     render() {
-      const H = this.H, rows = latestOf(F()).sort((a, b) => b.Z_EM - a.Z_EM);
+      const H = this.H, st = S.ew, rows = latestOf(F()).sort((a, b) => b.Z_EM - a.Z_EM);
       const stress = Object.fromEntries(standardStress(F()).map((x) => [x.row.Entity, x]));
       const { hits, by } = evalTriggers(rows, stress);
-      {
-        const n = rows.length, lv = (k) => rows.filter((r) => by[r.Entity].level === k).length;
-        const common = CFG.TRIGGER_RULES.filter((r) => r.id !== "routine" && hits[r.id].length).sort((a, b) => hits[b.id].length - hits[a.id].length)[0];
-        put(H.strip,
-          tile("Alert", "alert", "Alert", String(lv("alert")), `of ${n}`, "at least one alert rule fires"),
-          tile("Watch", "watch", "Watch", String(lv("watch")), `of ${n}`, "watch rules only"),
-          tile("Good", "ok", "Good", String(lv("ok")), `of ${n}`, "routine annual monitoring"),
-          countTile("Fail the stress test", hits.stress_drop.length, n, "drop a zone under standard stress"),
-          tile("Most common trigger", null, null, common ? String(hits[common.id].length) : "0", common ? "SOEs" : "", common ? common.short : "no rule fires"));
-      }
-      H.rules.body.replaceChildren(simpleTable(["Signal", "Condition", "Pre-agreed action (example)", "SOEs"],
-        CFG.TRIGGER_RULES.map((r) => [el("td", {}, stChip(r.level)), r.condition, r.action, el("td", {}, el("div", { class: "soe-list" }, hits[r.id].length ? hits[r.id].map((n) => el("span", {}, n)) : el("span", { style: "background:transparent;border-color:transparent;color:var(--muted)" }, "None")))])));
-      H.rules.body.querySelector("table").id = "rulesTable";
-      H.board.body.replaceChildren(signalBoard(rows, by));
-      const names = rows.map((r) => r.Entity);
-      if (!names.includes(S.ew.tl)) S.ew.tl = (rows.map((r) => [r.Entity, E.notchChange(S.en, r.Entity)[2] ?? 0]).sort((a, b) => a[1] - b[1])[0] || [])[0];
-      const sel = fSelect(null, names, S.ew.tl, (v) => { S.ew.tl = v; this.render(); });
-      const hist = S.en.filter((r) => r.Entity === S.ew.tl).sort((a, b) => a.Year - b.Year);
+      const n = rows.length, lv = (k) => rows.filter((r) => by[r.Entity].level === k).length;
+      const common = CFG.TRIGGER_RULES.filter((r) => r.id !== "routine" && hits[r.id].length).sort((a, b) => hits[b.id].length - hits[a.id].length)[0];
+      put(H.strip,
+        tile("Alert", "alert", "Alert", String(lv("alert")), `of ${n}`, "at least one alert rule fires"),
+        tile("Watch", "watch", "Watch", String(lv("watch")), `of ${n}`, "watch rules only"),
+        tile("Good", "ok", "Good", String(lv("ok")), `of ${n}`, "routine annual monitoring"),
+        countTile("Fail the stress test", hits.stress_drop.length, n, "drop a zone under standard stress"),
+        tile("Most common trigger", null, null, common ? String(hits[common.id].length) : "0", common ? "SOEs" : "", common ? common.short : "no rule fires"));
+      // the SOE in focus: the most severe and weakest first, then the reader's choice
+      const order = rows.slice().sort((a, b) => ({ alert: 0, watch: 1, ok: 2 }[by[a.Entity].level] - { alert: 0, watch: 1, ok: 2 }[by[b.Entity].level]) || a.Z_EM - b.Z_EM).map((r) => r.Entity);
+      if (!order.includes(st.sel)) st.sel = order[0];
+      const pick = (nm) => { st.sel = nm; this.render(); };
+      H.board.body.replaceChildren(signalBoard(rows, by, pick, st.sel));
+      const i = order.indexOf(st.sel), r = rows.find((q) => q.Entity === st.sel), b0 = by[st.sel];
+      const rules = b0.rules.map((id) => RULE_BY[id]).filter(Boolean).sort((a, c) => ({ alert: 0, watch: 1, ok: 2 }[a.level] - { alert: 0, watch: 1, ok: 2 }[c.level]));
+      H.plan.head.querySelector("h3").textContent = `Action plan · ${st.sel}`;
+      const hist = S.en.filter((q) => q.Entity === st.sel).sort((a, c) => a.Year - c.Year);
       const ol = el("ol", { class: "tl" }, hist.map((h) => el("li", { class: h.Zone === "Distress" ? "hot" : "" }, el("span", { class: "when" }, String(h.Year)), el("span", { class: "rail" }),
-        el("div", { class: "what" }, "Z″ ", el("b", {}, fmt(h.Z_EM, 2)), ` · ${h.Rating} · PD ${pctAuto(E.pdByRating(h.Rating))}`, zoneChip(h.Zone)))));
-      const x = stress[S.ew.tl];
-      if (x) { const r = last(x.str), b = last(x.base); ol.appendChild(el("li", { class: "proj" }, el("span", { class: "when" }, `${r["Calendar Year"]} stress`), el("span", { class: "rail" }), el("div", { class: "what" }, "Z″ ", el("b", {}, fmt(r.Z_EM, 2)), ` · ${r.Rating} under standard stress (no shock ${fmt(b.Z_EM, 2)}, ${b.Rating})`, zoneChip(r.Zone)))); }
-      H.tl.body.replaceChildren(el("div", { class: "row-ctl", style: "margin-bottom:10px" }, el("span", { class: "chips-label" }, "SOE"), sel), ol);
+        el("div", { class: "what" }, "Score ", el("b", {}, fmt(h.Z_EM, 2)), ` · ${h.Rating} · PD ${pctAuto(E.pdByRating(h.Rating))}`, zoneChip(h.Zone)))));
+      const x = stress[st.sel];
+      if (x) { const rs = last(x.str), rb = last(x.base); ol.appendChild(el("li", { class: "proj" }, el("span", { class: "when" }, `${rs["Calendar Year"]} stress`), el("span", { class: "rail" }), el("div", { class: "what" }, "Score ", el("b", {}, fmt(rs.Z_EM, 2)), ` · ${rs.Rating} under standard stress (no shock ${fmt(rb.Z_EM, 2)}, ${rb.Rating})`, zoneChip(rs.Zone)))); }
+      const power = /power|utilit|energy|electric/i.test(r.Sector || "");
+      H.plan.body.replaceChildren(
+        el("div", { class: "row-ctl", style: "margin-bottom:10px" },
+          fSelect("SOE", order, st.sel, (v) => pick(v)),
+          el("div", { class: "btn-row" }, el("button", { class: "btn-ghost", type: "button", disabled: i <= 0 ? true : null, onclick: () => pick(order[i - 1]) }, "← Previous"),
+            el("button", { class: "btn-ghost", type: "button", disabled: i >= order.length - 1 ? true : null, onclick: () => pick(order[i + 1]) }, "Next →")),
+          el("span", { class: "muted", style: "font-size:12px" }, `${i + 1} of ${order.length}, most severe first`)),
+        el("div", { class: "ew-plan" },
+          el("p", { class: "note", style: "margin-top:0" }, stChip(b0.level), ` ${st.sel} (${r.Sector}) · distress score ${fmt(r.Z_EM, 2)}, ${String(r.Zone).toLowerCase()} zone, ${distressWhy(r)}.`),
+          rules.map((rule) => el("div", {}, el("h4", {}, stChip(rule.level, rule.short), el("span", { class: "muted", style: "font-weight:400;font-size:12px" }, rule.category ? rule.category + " · " : "", rule.condition)),
+            el("ol", {}, (rule.steps || [rule.action]).map((t) => el("li", {}, t))))),
+          el("div", { class: "btn-row", style: "margin-top:12px" },
+            el("button", { class: "btn", type: "button", onclick: () => { S.sh.soe = st.sel; S.sh.year = r.Year; S.sh.view = "single"; S.sh.mode = "standard"; Object.assign(S.sh.mags, STD_MAG, { fuel_shock_path: [] }); S.built.shock = false; showTab("shock"); window.scrollTo({ top: 0 }); } }, "Open in Shock Scenarios →"),
+            power && b0.level !== "ok" ? el("span", { class: "muted", style: "font-size:12px" }, "Power utility: a candidate for a deep dive in the energy-sector fiscal-risk model.") : null)),
+        el("details", { class: "plain", open: st.histOpen ? true : null, ontoggle: (e) => { st.histOpen = e.target.open; } }, el("summary", {}, "Score history and standard-stress projection"), ol));
+      // rules grouped by issue, with a filter
+      const cats = CFG.TRIGGER_CATEGORIES || uniq(CFG.TRIGGER_RULES.map((q) => q.category));
+      if (st.cat !== "all" && !cats.includes(st.cat)) st.cat = "all";
+      const chips = el("div", { class: "ew-cats" }, el("span", { class: "chips-label" }, "Issue"),
+        [["all", "All"], ...cats.map((c) => [c, c])].map(([k, l]) => el("button", { class: "chip", type: "button", "aria-pressed": String(st.cat === k), onclick: () => { st.cat = k; this.render(); } },
+          l, k === "all" ? null : el("span", { class: "muted" }, ` ${CFG.TRIGGER_RULES.filter((q) => q.category === k).reduce((a, q) => a + hits[q.id].length, 0)}`))));
+      const shown = cats.filter((c) => st.cat === "all" || st.cat === c);
+      H.rules.body.replaceChildren(chips, ...shown.map((c) => {
+        const rs = CFG.TRIGGER_RULES.filter((q) => q.category === c);
+        if (!rs.length) return null;
+        return el("div", { class: "ew-group" }, el("h4", {}, c), rs.map((q) => el("div", { class: "ew-rule" },
+          el("div", {}, stChip(q.level)),
+          el("div", {}, el("div", { class: "cond" }, q.short), el("div", { class: "muted", style: "font-size:12.5px" }, q.condition),
+            el("div", { class: "soe-list" }, hits[q.id].length ? hits[q.id].map((nm) => el("span", { class: "pick-chip", role: "button", tabindex: "0", onclick: () => pick(nm), onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(nm); } } }, nm)) : el("span", { style: "background:transparent;border-color:transparent;color:var(--muted)" }, "None"))),
+          el("div", {}, el("b", { style: "font-size:12px;color:var(--ink-2)" }, "Follow-up"), el("ol", {}, (q.steps || [q.action]).map((t) => el("li", {}, t)))))));
+      }));
+      const tbl = H.rules.body.querySelector("table"); if (tbl) tbl.id = "rulesTable";
     },
   };
 
@@ -2760,7 +3479,7 @@
       const cv = card("Sources and caveats");
       const cnts = Object.keys(CFG.PARAMETER_STATUS_LABELS).map((k) => [k, CFG.PARAMETER_REGISTER.filter((r) => r.status === k).length]);
       cv.body.append(el("ul", { class: "caveats" }, caveats().map((t) => el("li", {}, t))),
-        el("p", { class: "note" }, "Parameter register: ", cnts.map(([k, c2], i) => [i ? " · " : "", el("b", {}, String(c2)), " " + CFG.PARAMETER_STATUS_LABELS[k].toLowerCase()]), ". Each is listed with its source on the ", go("assumptions", "Assumptions & sources"), " tab."));
+        el("p", { class: "note" }, "Parameter register: ", cnts.map(([k, c2], i) => [i ? " · " : "", el("b", {}, String(c2)), " " + CFG.PARAMETER_STATUS_LABELS[k].toLowerCase()]), ". Each is listed with its source in the ", go("assumptions", "Technical notes"), "."));
       po.body.replaceChildren(rt.root, bd.root, cv.root);
       H.gen.textContent = `Generated in this page on ${new Date().toISOString().slice(0, 10)} from ${S.label}. SOE Fiscal Risk Tool — HTML version.`;
       if (this.pending) this.pending();
@@ -2785,7 +3504,7 @@
       const dict = card("Standard data schema", `The ${CFG.SCHEMA.variables.length} variables the upload understands. Headers are matched by exact name, then known synonyms, then close spelling (similarity ≥ ${CFG.SCHEMA.fuzzy_cutoff}).`);
       dict.body.append(simpleTable(["Key", "Label", "Statement", "Kind", "Req.", "Used by", "Also recognised as"], SCHEMA_VARS().map((v) => [el("td", { class: "mono" }, v.key), v.label, v.statement, v.kind, v.required ? "yes" : "", v.used_by, el("td", { class: "wrap-cell" }, v.synonyms.join("; "))]), { cls: "compact dict", tall: true }),
         el("div", { class: "btn-row", style: "margin-top:10px" }, dataButtons(templateCSV, "soe_tool_template.csv", "template"), dataButtons(dictionaryCSV, "soe_variable_dictionary.csv", "dictionary")));
-      root.replaceChildren(pageHead("MODEL GOVERNANCE", "Assumptions & sources", "Every number the tool relies on, where it comes from, and how firm it is. Placeholders are numbers the tool needs to run but that still need a literature or data source before results are used in policy advice."),
+      root.replaceChildren(pageHead("TECHNICAL NOTES · FOR ANALYSTS", "Assumptions & sources", "Every number the tool relies on, where it comes from, and how firm it is. Placeholders are numbers the tool needs to run but that still need a literature or data source before results are used in policy advice. This page backs up the technical note; it is kept off the main tab bar."),
         tiles, el("div", { class: "stack", style: "margin-top:16px" }, H.reg.root, dict.root),
         el("div", { class: "foot" }, el("div", {}, "The register lives in config.PARAMETER_REGISTER; update a row's status and source there when a placeholder gets calibrated. Values shown are the config defaults — sliders on the other tabs can change them for a run.")));
     },
@@ -2797,6 +3516,10 @@
       btnBox.replaceChildren(dataButtons(() => toCSV(["group", "parameter", "value", "status", "source", "used_in"], rows.map((r) => [r.group, r.parameter, r.value, labels[r.status], r.source, r.used_in])), "parameter_register.csv"));
     },
   };
+
+  /*__EXPLAINER_JS__*/
+
+  /*__SIMPLE_JS__*/
 
   /* =====================================================================
      optional upload-only fiscal-support additions

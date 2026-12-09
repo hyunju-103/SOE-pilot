@@ -314,6 +314,54 @@ CATEGORY_LABELS = {
 }
 CATEGORY_ORDER = ["profitability", "liquidity", "solvency", "fiscal_dependency"]
 
+# Plain-language text for the KPI Dashboard's default view and the Simple view, written for a reader
+# with no finance background. Text only: no ratio, cut-off or group membership is defined here.
+# CATEGORY_EXPLAIN: the question each group answers and why the budget should care.
+CATEGORY_EXPLAIN = {
+    "profitability": {
+        "question": "Does the company earn more than it spends?",
+        "text": "Profitability compares what the company earns with what it costs to run. A company that loses money year after year uses up its owners' stake and, for a State-owned company, sooner or later needs money from the budget. Look first at whether the lines sit above zero, then at whether they are rising or falling.",
+    },
+    "liquidity": {
+        "question": "Can the company pay this year's bills?",
+        "text": "Liquidity compares the cash and near-cash the company holds with the bills that fall due within a year. A company can be profitable on paper and still run out of cash. When it does, suppliers go unpaid, arrears build up, and the State is asked for urgent support.",
+    },
+    "solvency": {
+        "question": "Does the company owe more than it can carry?",
+        "text": "Solvency looks at how much the company owes, compared with what it owns and with what it earns. Heavy debt is the main route by which a State-owned company's troubles reach the budget: when the company cannot service its debt, the State often has to step in, with or without a formal guarantee. The group also holds two ratios on how hard the company's assets work.",
+    },
+    "fiscal_dependency": {
+        "question": "How much does the company already rely on the budget?",
+        "text": "These ratios show how much of the company's income and spending is covered by government grants, and how much tax it is charged. A company that lives on grants is already a cost to the budget, whatever its accounts say about profit. A rising line means that cost is growing.",
+    },
+}
+KPI_HOW_TO_READ = (
+    "Each chart follows one ratio over the years. The dashed lines are the tool's cut-offs: on the good side of the "
+    "\"good\" line the ratio is healthy, on the wrong side of the \"alert\" line it needs attention, and in between it is "
+    "on watch. The cut-offs are illustrative."
+)
+# KPI_PLAIN: one sentence per ratio, without accounting terms. The technical definition stays in
+# KPI_THRESHOLDS[key]["description"].
+KPI_PLAIN = {
+    "operating_margin": "Of every 100 the company earns, how much is left after its running costs, before interest and tax. Below zero, it loses money on its core business.",
+    "cost_recovery": "The company's own income, without government grants, compared with its running costs. Below 1, that income does not cover those costs.",
+    "net_margin": "Of every 100 the company earns, how much is left at the very end, after interest and tax.",
+    "ebitda_margin": "Of every 100 the company earns, how much is left after running costs, before wear and tear on equipment, interest and tax.",
+    "roa": "The year's profit compared with everything the company owns. It shows how much the assets earn.",
+    "roe": "The year's profit compared with the owners' stake in the company. Not shown when that stake is negative, because the ratio then misleads.",
+    "current_ratio": "What the company can turn into cash within a year, compared with the bills due within a year. Below 1, it cannot cover them.",
+    "working_capital_ratio": "What is left of the company's short-term funds after this year's bills, as a share of everything it owns. Below zero, the bills are larger than the funds.",
+    "debt_to_ebitda": "Roughly how many years of cash profit from operations it would take to repay everything the company owes. Lower is better. Not shown when that profit is negative.",
+    "liabilities_to_assets": "How much of what the company owns is financed by money it owes rather than by its owners. Lower is better.",
+    "interest_coverage": "How many times the profit from operations covers the year's interest bill. Below 1, the profit does not pay the interest.",
+    "debt_to_equity": "What the company owes compared with the owners' stake. Lower is better. Not shown when that stake is negative.",
+    "asset_turnover": "The revenue earned for each unit of assets. A low value means large assets that bring in little.",
+    "depreciation_to_ebitda": "The share of cash profit from operations that wear and tear on equipment uses up. Lower is better.",
+    "grants_to_revenue": "Government grants compared with the company's revenue. The higher it is, the more the company lives on the budget.",
+    "grants_to_expense": "The share of the company's spending that government grants pay for. Lower is better.",
+    "effective_tax_rate": "Tax charged compared with the profit from operations. Only meaningful when that profit is positive.",
+}
+
 # ---------------------------------------------------------------------------
 # Shock module defaults — sector fuel cost shares from SOE_shock_framework.pdf
 # (Section 4); remaining defaults are starting points pending calibration.
@@ -420,6 +468,8 @@ DEFAULT_CASH_SETTINGS = {
     "collect_households": 1.0, "collect_large_private": 1.0, "collect_public": 1.0,   # in-year collection rates by segment
     "share_households": 0.55, "share_large_private": 0.30, "share_public": 0.15,     # segment shares of customer revenue (placeholders)
     "customer_arrears_collected": 0.5,  # share of unpaid customer bills collected the next year
+    "customer_arrears_provision_share": 1.0,  # share of new unpaid customer bills treated as a loss when billed; what is
+                                        # later collected of it comes back as income (0 = keep them as a full-value current asset)
     "demand_growth": 0.0,               # yearly growth of sales and cash operating costs
     "losses_change": 0.0,               # change in network losses, share of billed sales lost at the same cost
     # probability of distress on the Shock Scenarios page
@@ -807,37 +857,191 @@ REPORT_STRESS_CHANNELS = {
     "arrears": ("Arrears", "arrears_pct_of_revenue"),
 }
 
+# Plain-language glossary for the How it works page (from the draft explainer "How SOE Pilot Works").
+HOW_GLOSSARY = [
+    {"term": "State-owned enterprise (SOE)", "def": "A company owned or controlled by the government, such as a power, water, transport, telecoms or farming company."},
+    {"term": "Contingent liability", "def": "A cost the government may have to pay only if something goes wrong, such as rescuing a state company."},
+    {"term": "Triage", "def": "A quick first sort to decide which cases need attention first. SOE Pilot is a triage tool, not a forecast."},
+    {"term": "Total assets", "def": "Everything the company owns: plants, networks, buildings, cash, money owed to it."},
+    {"term": "Current assets", "def": "The part of what the company owns that turns into cash within a year: cash, customer bills, stock."},
+    {"term": "Working capital", "def": "Current assets minus current liabilities: what is left of the money arriving within a year after paying the bills due within a year."},
+    {"term": "Total liabilities", "def": "Everything the company owes: loans, bonds, supplier bills and other debts."},
+    {"term": "Current liabilities", "def": "The part of what the company owes that must be paid within a year."},
+    {"term": "Equity", "def": "What the company owns minus what it owes: the owners' cushion against losses."},
+    {"term": "Operating profit (EBIT)", "def": "Earnings from the company's business before interest and tax are paid."},
+    {"term": "Retained earnings", "def": "The running total of all past profits and losses kept in the company. Negative after years of losses."},
+    {"term": "Distress score (Altman Z″-EM)", "def": "One number that combines the four health checks with fixed weights. Higher is healthier."},
+    {"term": "Zone", "def": "Distress, Grey or Safe: three broad bands of the distress score."},
+    {"term": "Indicative rating", "def": "A rating label (AAA to D) read off the distress score. Not an agency rating."},
+    {"term": "Probability of distress (PD)", "def": "The chance that, in a given year, the company needs the government to rescue it."},
+    {"term": "Exposure at default (EAD)", "def": "How much is at stake if the company needs a rescue. By default, everything it owes."},
+    {"term": "Loss given default (LGD)", "def": "The share of the exposure the government ends up paying after recoveries. Default 70%."},
+    {"term": "Expected fiscal cost (EFC)", "def": "Exposure × share the government bears × chance of distress. An average over possible futures, not the cost of a failure."},
+    {"term": "Shock", "def": "A ‘what if’ applied to a company's accounts, such as a fuel price rise or a currency fall."},
+    {"term": "Cash gap", "def": "Money the company needs in a year but doesn't have. By default the tool assumes it borrows to fill it."},
+    {"term": "No-shock path", "def": "The company's accounts rolled forward with nothing going wrong. Every shock is compared with it."},
+    {"term": "Monte Carlo simulation", "def": "Running the same calculation many times with randomly drawn shock sizes, to see the spread of outcomes."},
+    {"term": "P50 (median)", "def": "The middle result: half the simulated outcomes are lower, half are higher."},
+    {"term": "P95 (fiscal-at-risk)", "def": "The result that only 1 in 20 simulated outcomes exceeds. Still an expected cost, not the cost of a failure."},
+    {"term": "Smooth PD curve (logistic)", "def": "A curve that turns any score into a PD without steps. Used only in Monte Carlo."},
+    {"term": "Notch", "def": "One step on the rating ladder, for example from B to B+."},
+    {"term": "Investment grade", "def": "The top part of the rating ladder, from BBB− up to AAA."},
+    {"term": "Debt sustainability analysis (DSA)", "def": "The IMF and World Bank method for judging whether a country's debt is sustainable. Its standard stress tests set the shock sizes the tool uses."},
+    {"term": "Basis point", "def": "One hundredth of a percentage point: 100 basis points = 1 percentage point."},
+    {"term": "Draw", "def": "One randomly chosen set of shock sizes in a Monte Carlo simulation: one possible future."},
+    {"term": "Arrears", "def": "Payments that are overdue. Government arrears are bills the government owes the company but has not paid."},
+    {"term": "Refinancing", "def": "Replacing a loan that comes due with a new loan."},
+    {"term": "EBITDA", "def": "Operating profit before depreciation and amortisation: roughly the cash the business generates from its activity."},
+    {"term": "Sovereign rating", "def": "The credit rating of the government itself. It caps how far support can lift a company's rating."},
+    {"term": "Nominal GDP", "def": "The value of everything a country produces in a year, in current prices. Used to show costs as a share of the economy."},
+]
+
+# Shock types offered on the Shock Scenarios page ("Custom shock" drop-down) and on the
+# How it works page. Plain-language text for non-specialists: what the shock is, which SOEs it
+# hits, which way is worse, and how it travels through the accounts. "guide" holds the size
+# buttons (mild / standard / severe) for the main magnitude; "standard" equals the standard
+# stress in DEFAULT_SHOCK_PARAMS. The sizes are illustrative: historical reference ranges
+# (median, minimum and maximum change over 3-5 years) are still to be added by the team.
+SHOCK_SIZE_NOTE = ("Sizes are illustrative starting points. 'Standard' is the DSA/DSF stress-test size. "
+                   "Historical reference ranges (median, minimum and maximum change over three to five years) "
+                   "are still to be added. If you have your own data, for example how much fuel prices rose "
+                   "last year, use that number.")
+SHOCK_TYPES = [
+    {"id": "fuel", "label": "Fuel price", "key": "fuel_shock_pct",
+     "what": "Fuel and other energy inputs become more expensive (or cheaper, if negative).",
+     "who": "SOEs that burn a lot of fuel: power producers with oil or gas plants, airlines, shipping, bus and rail companies.",
+     "direction": "Higher is worse: +25% means the fuel bill is a quarter higher.",
+     "path": ["The fuel bill rises.",
+              "Part of it may be passed on to customers through tariffs, or paid by the State as compensation.",
+              "What is left lowers operating profit.",
+              "The loss leaves a cash gap, which the SOE fills by borrowing.",
+              "Less profit and more debt weaken the health checks, so the distress score falls.",
+              "A higher chance of distress on a bigger debt raises the expected fiscal cost."],
+     "results": "Lowers operating profit (health check 3) and, through losses and borrowing, savings (2) and the equity cushion (4).",
+     "data": "Fuel cost as a share of operating expense, and the tariff and compensation rules of the regulator.",
+     "guide": {"mild": 0.10, "standard": 0.25, "severe": 0.60}},
+    {"id": "fx", "label": "Exchange rate (currency fall)", "key": "fx_shock_pct",
+     "what": "The local currency loses value against the dollar or the euro (or gains, if negative).",
+     "who": "SOEs with debt in foreign currency or imported inputs (fuel, equipment) but revenue in local currency.",
+     "direction": "Higher is worse: 30% means the local currency loses 30% of its value.",
+     "path": ["Costs paid in foreign currency rise; revenue earned in foreign currency rises too.",
+              "Debt in foreign currency is worth more in local money (revaluation).",
+              "Operating profit falls and the revaluation loss cuts equity straight away.",
+              "Debt rises relative to assets, so the equity cushion (health check 4) thins.",
+              "The distress score falls; the chance of distress and the expected fiscal cost rise."],
+     "results": "Mostly through the equity cushion (health check 4) when much of the debt is in foreign currency; through operating profit (3) when costs are imported.",
+     "data": "Share of debt in foreign currency (loan schedule), and shares of costs and revenue in foreign currency.",
+     "guide": {"mild": 0.10, "standard": 0.30, "severe": 0.50}},
+    {"id": "rates", "label": "Interest rates", "key": "rate_shock_bps",
+     "what": "Borrowing costs rise: on floating-rate loans at once, and on debt that must be refinanced as it falls due.",
+     "who": "SOEs with much floating-rate debt or much debt coming due soon (short-term loans, overdrafts).",
+     "direction": "Higher is worse: +200 basis points means +2 percentage points.",
+     "path": ["Interest on floating-rate debt, and on debt that is rolled over, goes up.",
+              "Operating profit does not change, but net income falls.",
+              "The loss is borrowed, so debt and interest grow further.",
+              "Savings (health check 2) and the equity cushion (4) shrink.",
+              "The distress score falls; the chance of distress and the expected fiscal cost rise."],
+     "results": "Works through net income, so it shows in savings (health check 2) and the equity cushion (4), not in operating profit.",
+     "data": "Share of debt at floating rates and the amount of debt coming due within a year (loan schedule).",
+     "guide": {"mild": 100, "standard": 200, "severe": 400}},
+    {"id": "revenue", "label": "Revenue fall (any cause)", "key": "revenue_shock_std_devs",
+     "what": "Sales fall for any reason: lower demand, a collapse in tourism, a drought, a pandemic. Use it when the shock you have in mind is not in this list.",
+     "who": "SOEs whose revenue swings a lot, or that depend on one market (tourism, exports, a commodity).",
+     "direction": "A bigger fall is worse. Set it as a % of revenue; the tool also shows it in standard deviations of the SOE's own revenue growth (the DSA convention is −1).",
+     "path": ["Revenue falls while costs stay where they were.",
+              "Operating profit drops by the share of the lost revenue that reaches profit.",
+              "The loss leaves a cash gap, filled by borrowing.",
+              "All four health checks weaken, so the distress score falls.",
+              "The chance of distress and the expected fiscal cost rise."],
+     "results": "Lowers operating profit (health check 3) first, then savings (2), working capital and the equity cushion (1, 4).",
+     "data": "Several years of revenue (the tool measures the SOE's own revenue volatility), or your own estimate of the fall.",
+     "guide": {"mild": -0.5, "standard": -1.0, "severe": -2.0}},
+    {"id": "arrears", "label": "Government arrears", "key": "arrears_pct_of_revenue",
+     "what": "The government does not pay bills it owes the SOE (for electricity, water or transport services, or compensation), and part of what is owed is written off.",
+     "who": "SOEs that sell a lot to ministries, agencies and other SOEs, or that rely on State compensation.",
+     "direction": "Higher is worse: the share of a year's revenue written off each shock year. 0 means the government pays on time.",
+     "path": ["Money the government owes the SOE is written off.",
+              "Current assets and equity fall at once (no effect on operating profit).",
+              "Working capital (health check 1), savings (2) and the equity cushion (4) weaken.",
+              "The distress score falls; the chance of distress and the expected fiscal cost rise.",
+              "The write-off cannot exceed the receivables and other non-cash current assets the SOE has."],
+     "results": "Hits working capital (health check 1), savings (2) and the equity cushion (4); operating profit is unchanged.",
+     "data": "Receivables from the government and public agencies, and how long they have been overdue.",
+     "guide": {"mild": 0.02, "standard": 0.05, "severe": 0.15}},
+]
+
 # EFC as a share of GDP — status bands for the overview tile (illustrative).
 REPORT_EFC_GDP_WATCH = 0.005
 REPORT_EFC_GDP_ALERT = 0.010
 
 # Trigger rules evaluated per SOE in report.py (evaluation logic keyed by id).
 # level: "alert" | "watch" | "ok". Actions are examples of pre-agreed responses.
+# category groups the rules on the Early Warning tab (filter chips); steps are the specific,
+# illustrative follow-up actions shown for an SOE that fires the rule. They follow common
+# SOE-oversight practice and still have to be agreed with the Ministry of Finance and aligned
+# with Bank / IMF / governance-team guidance before use.
+TRIGGER_CATEGORIES = ["Overall health", "Solvency & debt", "Liquidity", "Stress test", "Trend", "Fiscal dependency"]
 TRIGGER_RULES = [
-    {"id": "distress", "level": "alert", "short": "Distress zone",
-     "condition": f"Z″ ≤ {Z_DISTRESS_CUTOFF} (distress zone)",
-     "action": "Activate the intervention protocol · require a restructuring plan · budget the expected fiscal cost explicitly for next year"},
-    {"id": "neg_equity", "level": "alert", "short": "Negative equity",
+    {"id": "distress", "level": "alert", "short": "Distress zone", "category": "Overall health",
+     "condition": f"Distress score (Z″) ≤ {Z_DISTRESS_CUTOFF} (distress zone)",
+     "action": "Activate the intervention protocol · require a restructuring plan · budget the expected fiscal cost explicitly for next year",
+     "steps": ["Within a month: the oversight unit informs the Ministry of Finance and the SOE board meets on the findings",
+               "Within three months: the SOE submits a financial recovery plan with measurable targets (costs, collections, tariffs, debt)",
+               "Budget the SOE's expected fiscal cost explicitly and disclose it in the fiscal risk statement",
+               "Quarterly reporting to the oversight unit until the SOE leaves the distress zone"]},
+    {"id": "neg_equity", "level": "alert", "short": "Negative equity", "category": "Solvency & debt",
      "condition": "Book equity ≤ 0 (liabilities exceed assets)",
-     "action": "Treat liabilities as a likely call on the budget · assess recapitalisation against restructuring"},
-    {"id": "debt_ebitda", "level": "alert", "short": "Debt/EBITDA",
+     "action": "Treat liabilities as a likely call on the budget · assess recapitalisation against restructuring",
+     "steps": ["Independent review of the balance sheet: asset values, unrecorded liabilities, arrears",
+               "Compare the options on cost to the budget: recapitalisation with conditions, restructuring, merger or liquidation",
+               "Record the SOE's liabilities as a contingent liability in the fiscal risk statement"]},
+    {"id": "debt_ebitda", "level": "alert", "short": "Debt/EBITDA", "category": "Solvency & debt",
      "condition": f"Debt/EBITDA > {KPI_THRESHOLDS['debt_to_ebitda']['red_cut']:.0f}× or EBITDA ≤ 0",
-     "action": "Prior approval for new borrowing and guarantees · review tariffs and public-service compensation"},
-    {"id": "stress_drop", "level": "alert", "short": "Fails stress test",
+     "action": "Prior approval for new borrowing and guarantees · review tariffs and public-service compensation",
+     "steps": ["Immediate board meeting and review by the oversight committee of the SOE's debt plan",
+               "Ministry of Finance prior approval for any new borrowing or guarantee",
+               "Check the maturity profile: refinance debt coming due before it falls due, avoid short-term rollovers",
+               "Review tariffs and public-service compensation"]},
+    {"id": "interest_cover", "level": "alert", "short": "Interest not covered", "category": "Solvency & debt",
+     "condition": f"Operating profit / interest < {KPI_THRESHOLDS['interest_coverage']['red_cut']:.0f}× (debt service at risk)",
+     "action": "Prepare for debt service problems · talk to lenders early · no new non-concessional borrowing",
+     "steps": ["Prepare a 12-month debt-service schedule and identify the payments at risk",
+               "Talk to lenders early about rescheduling rather than waiting for an emergency budget transfer",
+               "No new non-concessional borrowing until operating profit covers interest again"]},
+    {"id": "liquidity", "level": "watch", "short": "Liquidity squeeze", "category": "Liquidity",
+     "condition": f"Current ratio < {KPI_THRESHOLDS['current_ratio']['red_cut']:.1f}× (bills due within a year exceed liquid assets)",
+     "action": "Monthly cash-flow monitoring · settle government arrears to the SOE · line up short-term financing",
+     "steps": ["Monthly cash-flow forecast sent to the oversight unit",
+               "Check arrears both ways: what the State owes the SOE (settle first) and what the SOE owes suppliers",
+               "Line up short-term financing before payments fall due"]},
+    {"id": "stress_drop", "level": "alert", "short": "Fails stress test", "category": "Stress test",
      "condition": "Standard stress drops the SOE one zone or more below its no-shock path",
-     "action": "Record the contingent liability in the fiscal risk statement · consider risk financing for the exposure"},
-    {"id": "grey", "level": "watch", "short": "Grey zone",
+     "action": "Record the contingent liability in the fiscal risk statement · consider risk financing for the exposure",
+     "steps": ["Record the SOE and its stress-test result in the fiscal risk statement",
+               "Find the shock that hurts most (Shock Scenarios tab) and ask the SOE for a contingency plan for it",
+               "Consider a contingency reserve or other risk financing for the exposure"]},
+    {"id": "grey", "level": "watch", "short": "Grey zone", "category": "Overall health",
      "condition": f"{Z_DISTRESS_CUTOFF} < Z″ ≤ {Z_SAFE_CUTOFF} (grey zone)",
-     "action": "Quarterly financial monitoring · require a performance improvement plan"},
-    {"id": "rating_fall", "level": "watch", "short": "Rating falling",
+     "action": "Quarterly financial monitoring · require a performance improvement plan",
+     "steps": ["Quarterly financial monitoring",
+               "Performance improvement plan with two or three targets (costs, collections, tariff)",
+               "Re-run the stress test as soon as new accounts arrive"]},
+    {"id": "rating_fall", "level": "watch", "short": "Rating falling", "category": "Trend",
      "condition": f"Indicative rating down {DYNAMIC_CAP_TRIGGER_NOTCHES}+ notches from the first to the latest year",
-     "action": f"Cap assumed government support at {DYNAMIC_CAP_TIER} (GRE dynamic cap) · commission a deep-dive review"},
-    {"id": "grant_dependency", "level": "watch", "short": "Grant-dependent",
+     "action": "Commission a deep-dive review · do not count on government support to hold the rating up",
+     "steps": ["Check whether the fall comes from one bad year or a steady trend",
+               "Commission a deep-dive review (for power utilities, the energy-sector fiscal-risk model)",
+               "Do not count on government support to hold the rating up"]},
+    {"id": "grant_dependency", "level": "watch", "short": "Grant-dependent", "category": "Fiscal dependency",
      "condition": f"Grants / revenue > {KPI_THRESHOLDS['grants_to_revenue']['red_cut']:.0%} — Z″ likely overstates health",
-     "action": "Read Z″ together with fiscal-dependency KPIs · review the transfer framework"},
-    {"id": "routine", "level": "ok", "short": "Routine",
+     "action": "Read Z″ together with fiscal-dependency KPIs · review the transfer framework",
+     "steps": ["Read the distress score together with the fiscal-dependency ratios (KPI Dashboard)",
+               "Review the transfer framework: what pays for public-service obligations, what covers losses",
+               "Make transfers rule-based and budgeted"]},
+    {"id": "routine", "level": "ok", "short": "Routine", "category": "Overall health",
      "condition": f"Z″ > {Z_SAFE_CUTOFF} and no other rule fires",
-     "action": "Routine annual monitoring"},
+     "action": "Routine annual monitoring",
+     "steps": ["Annual monitoring with audited accounts", "Keep the SOE's data in the standard template up to date"]},
 ]
 
 
@@ -900,6 +1104,11 @@ PARAMETER_REGISTER = [
        "Illustrative; calibrate from sovereign/SOE spread episodes", "Standard stress"),
     _p("Shock magnitudes", "Government arrears (standard stress)", f"{_S['arrears_pct_of_revenue']:.0%} of revenue a year", "placeholder",
        "Illustrative; calibrate from arrears data where available", "Standard stress"),
+    _p("Shock magnitudes", "Size guide (mild / standard / severe)",
+       "; ".join(f"{t['label']}: {t['guide']['mild']:g} / {t['guide']['standard']:g} / {t['guide']['severe']:g}" for t in SHOCK_TYPES), "placeholder",
+       "Illustrative; replace with historical median, minimum and maximum changes over 3-5 years", "Shock Scenarios (Custom shock)"),
+    _p("Shock magnitudes", "Portfolio macro shock (default sizes)", "revenue −10% for every SOE, borrowing cost +200 bps; severity drawn ±50% (300 draws)", "design",
+       "Set by the user; ranks SOEs by the expected fiscal cost the same shock adds, not a sum of simultaneous failures", "Shock Scenarios (Portfolio macro shock)"),
     _p("Shock dynamics", "Shock profile", f"full magnitude for {_S['shock_duration_years']} years, then off (no AR(1)); fuel can follow a per-year path instead", "design",
        "Step profile chosen for transparency; persistence (years) to be justified from data — the tool does not use an AR(1) process. "
        "The fuel channel also takes an explicit annual price path (fuel_shock_path), as the IMF SOE Stress Test Tool does for oil", "Shock Scenarios, Monte Carlo"),
@@ -972,6 +1181,10 @@ PARAMETER_REGISTER = [
        f"households {DEFAULT_CASH_SETTINGS['collect_households']:.0%}, large private {DEFAULT_CASH_SETTINGS['collect_large_private']:.0%}, public {DEFAULT_CASH_SETTINGS['collect_public']:.0%}; "
        f"shares {DEFAULT_CASH_SETTINGS['share_households']:.0%}/{DEFAULT_CASH_SETTINGS['share_large_private']:.0%}/{DEFAULT_CASH_SETTINGS['share_public']:.0%}", "placeholder",
        "Task team review: public administrations usually the weakest payer. Sales shares are placeholders; set from the SOE's billing data", "Shock Scenarios"),
+    _p("Tariffs and collections", "Unpaid customer bills treated as a loss", f"{DEFAULT_CASH_SETTINGS['customer_arrears_provision_share']:.0%}", "design",
+       "Conservative default so that lower collections cannot raise Z-EM: an unpaid bill is a loss (below EBIT, like the State compensation provision) "
+       "until collected, and later collections ('collected the next year') come back as income. 0% keeps unpaid bills as a full-value current asset, "
+       "which raised X1 when the gap was borrowed long-term", "Shock Scenarios"),
     _p("Tariffs and collections", "Demand growth and losses", "0% / 0%", "user",
        "Macro drivers in the task team review; demand growth scales sales and cash costs together, losses cut customer revenue at the same cost", "Shock Scenarios"),
     _p("Probability of distress", "PD method", f"{DEFAULT_CASH_SETTINGS['pd_method']}; logistic sensitivity a {DEFAULT_CASH_SETTINGS['pd_logit_a']}, b {DEFAULT_CASH_SETTINGS['pd_logit_b']}", "placeholder",

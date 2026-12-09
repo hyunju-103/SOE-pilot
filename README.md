@@ -100,15 +100,21 @@ to the server. On Streamlit Community Cloud, point the app at `Home.py`.
 ## Interactive HTML version
 
 The **HTML version** page (next to Home in the top nav) exports the whole
-tool as one self-contained `.html` file. Every Streamlit page becomes a tab:
-Home (overview, toolkit modules, upload with column mapping, data quality),
-**Report** (five sections — executive summary, financial performance,
-distress and fiscal risk, stress tests by channel, policy implications — with
-a print / save-as-PDF button when the file is opened on its own), KPI
-Dashboard, Altman Z-EM, Expected Fiscal Cost, Shock Scenarios (sliders,
-single scenario, Monte Carlo, all SOEs), Government Support, Early Warning
-(trigger rules) and Assumptions & sources (parameter register, data
-dictionary). It opens in any browser with no Python or server, works
+tool as one self-contained `.html` file. Tabs, in the order agreed on
+2026-10-26 (see `docs/CHANGES-meeting-2026-10-26.md`): Home (overview, scope,
+toolkit modules, upload with column mapping, data quality), **How it works**
+(scroll-driven guide for non-specialists: the website tab by tab, then
+every step of the calculation for one example SOE, with interactive shock
+transmission), KPI Dashboard, Distress Indicator (Altman Z-EM), Expected
+Fiscal Cost, Shock Scenarios (PD × EAD × LGD first; no shock / standard
+stress / one custom shock at a time; one SOE, Monte Carlo simulation,
+portfolio macro shock ranking, model check against past years),
+Early Warning (trigger rules grouped by issue, with an action plan per SOE)
+and **Report** (five sections, with a print / save-as-PDF button when the
+file is opened on its own). Government Support and Technical notes
+(assumptions & sources: parameter register, data dictionary) are kept off
+the tab bar but still built; open them from the links in the page or with
+`#view-gre` / `#view-assumptions`. It opens in any browser with no Python or server, works
 offline, follows the viewer's light/dark setting, and people can load their
 own CSV/Excel file into it (headers are matched to the schema the same way
 as in Python).
@@ -134,6 +140,7 @@ python tests/check_cash_channel.py      # oil-shock cash channel checks
 python tests/check_fuel_path_cash.py    # fuel path, oil linkage, tariff base, cash-first (needs git for the bit-exact part)
 python tests/check_cash_waterfall.py    # cash waterfall, refinancing, borrowing cap / emergency support, RMA coverage
 python tests/check_waterfall_v2.py      # country orders, shortfall rules, adoption, late interest, default, tariffs and collections, PD methods
+python tests/check_collections_sign.py  # needs Node.js; lower collections never raise Z-EM (both engines)
 ```
 
 From a shell:
@@ -368,8 +375,11 @@ which the utility borrows to cover.
     When the data report `Cash and Equivalents`, each year's cash shortfall
     is paid first from cash above the floor, times the share; only the rest
     is borrowed (short-term / long-term split as above). A later surplus
-    repays short-term debt, then rebuilds the cash drawn — never above the
-    cumulative drawdown; anything beyond stays in total assets as before.
+    repays short-term debt; the rest is held as cash, a current asset (it
+    first rebuilds the cash drawn). Before November 2026 the part beyond the
+    cumulative drawdown left current assets, which made a profitable SOE look
+    less liquid than one whose customers paid late
+    (`docs/CHANGES-collections-sign.md`).
     This follows the financing order of the IMF SOE Stress Test Tool User
     Guide (2023, Section VIII): cash first, then borrowing, then injections —
     many SOEs in developing countries cannot borrow quickly. Without a cash
@@ -398,7 +408,10 @@ which the utility borrows to cover.
     of the State receivable counted in current assets
     (`receivable_current_share`), collection rates for households, large
     private customers and public administrations (unpaid bills become
-    `Customer Arrears`), demand growth and network losses.
+    `Customer Arrears`; `customer_arrears_provision_share`, default 100%, of
+    each year's new unpaid bills is a loss when billed and comes back as
+    income when collected, so lower collections cannot raise Z-EM), demand
+    growth and network losses.
   - *Probability of default* (`pd_method`, below LGD and EAD): rating bands
     (at most 40%), rating bands with a logistic tail below the D threshold,
     a logistic curve in Z-EM, or a user value for deterministic views.
@@ -488,3 +501,19 @@ back exactly (it also switches cash-first off); `cash_buffer_share = 0`
 keeps the balanced balance sheet but borrows every shortfall, which is the
 064ac24 engine bit for bit (`tests/check_fuel_path_cash.py`).
 
+
+## Simple view (November 2026)
+
+The HTML tool opens in a **Simple view** for country economists: load the accounts, pick one of eight
+scenarios, read the cost to the budget as a share of GDP, open one SOE for the reasons and the follow-up.
+Charts lead (the cost year by year, the distress score with its thresholds); it has no sliders and shows no
+local-currency amounts. The tabs described above sit behind the **Analyst view** button in the header;
+`#view-<tab>` links open them directly. The KPI Dashboard's default view shows one group of ratios at a time
+as small charts with a plain explanation.
+
+GDP comes from a saved IMF World Economic Outlook table, `assets/weo_gdp.json`, embedded in the page at build
+time. Refresh it after each WEO release with `python scripts/fetch_weo_gdp.py`, then rebuild the HTML.
+
+The Simple view lives in `templates/simple.js` and `templates/simple.css`, uses the same functions and
+settings as Home, Report and Early Warning, and is checked by `tests/check_simple_view.py` (needs Playwright)
+and `tests/check_gdp_table.py`. See `docs/CHANGES-simple-view.md` and `docs/DESIGN-simple-view.md`.

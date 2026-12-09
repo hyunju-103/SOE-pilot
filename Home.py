@@ -4,9 +4,10 @@ SOE Fiscal Risk Tool — main entry point.
     streamlit run Home.py
 
 Shows the interactive tool full-window, exactly as the HTML version looks:
-Home, Report, KPI Dashboard, Altman Z-EM, Expected Fiscal Cost, Shock
-Scenarios, Government Support, Early Warning and Assumptions & sources, with
-the demo portfolio loaded and an upload box for your own CSV/Excel file.
+Home, How it works, KPI Dashboard, Distress Indicator, Expected Fiscal Cost,
+Shock Scenarios, Early Warning and Report (Government Support and Technical
+notes are built but kept off the tab bar), with the demo portfolio loaded and
+an upload box for your own CSV/Excel file.
 
 The currently published UI is the reviewed standalone
 SOE-Fiscal-Risk-Final.html (preferred when present); report.py/templates
